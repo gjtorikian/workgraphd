@@ -17,6 +17,22 @@ In a second terminal, use `workg doctor`, `workg inbox --all` and `workg rex ins
 
 Configuration defaults to `~/.config/workgraphd` and service state defaults to `~/.local/state/workgraphd`, respecting XDG directories. Override with WORKGRAPHD_CONFIG_DIR and WORKGRAPHD_STATE_DIR. The daemon creates profile.json, a local token, a stable host identity and a SQLite journal. Protect these directories. The profile contains the token path. Never copy credentials to a phone or a public repo. Configuration can include a private .env file. Preserve WORKGRAPH_STORE, PI_CODING_AGENT_DIR and the original Git and Pi settings.
 
+## Test one real pull request
+
+Use this from any directory on the work host with Git, an authenticated `gh`, Pi and `workg` on PATH. The installed observer can stay running.
+
+```sh
+pr='https://github.com/OWNER/REPO/pull/123'
+workgraphd review-pr "$pr" --check
+workgraphd review-pr "$pr" --rex
+```
+
+`--check` reads GitHub metadata and the patch, prints the open PR's URL, head SHA and byte count, and exits before invoking Pi. The patch must be nonempty and at most 100,000 bytes.
+
+`--rex` starts a real Pi review with your provider credentials and may incur model charges. It fetches the base commit into a temporary directory and supplies the PR changes as a patch. The launcher invokes `workg review` against a temporary host restricted to that URL and head. Coordinators, automatic reviews and GitHub writes are disabled there. Pi has read-only tools. Findings print in the launching terminal. Nothing is posted to the PR.
+
+Join the **Review OWNER/REPO PR #123 …** session in Rex. Open the PR with Return and scroll to read the findings. Press Return again to inspect the reviewer, then again for tool events. Leave the launcher open until you finish. Press Return there at the final prompt to close its monitor and remove the temporary checkout and history. Omit `--rex` to print the review and exit without opening a monitor.
+
 ## macOS service
 
 Run after initializing the directories. Use the permanent absolute location of the daemon.

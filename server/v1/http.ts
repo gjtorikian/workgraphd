@@ -117,7 +117,7 @@ export function api(app: Express, v: View, c: Commands) {
         "review-targets",
         v.active ? "commands" : "observer",
       ],
-      commands: v.active ? allCommands : [],
+      commands: v.reviewOnly ? ["review"] : v.active ? allCommands : [],
     }),
   );
   r.get("/work", (req, res) =>

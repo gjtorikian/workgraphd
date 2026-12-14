@@ -164,6 +164,7 @@ export class View {
     readonly status: (id: string) => RunStatus,
     readonly cache: PullRequestCache,
     readonly journal: Journal,
+    readonly reviewOnly?: { url: string; headSha: string },
   ) {}
   init() {
     for (const entry of this.registry.list()) {
@@ -273,7 +274,9 @@ export class View {
           attentionId: uid,
           summary: clean(
             (outdated ? "Review outdated. " : "") +
-              (decision?.question || nextStep(i, time)),
+              (this.reviewOnly && kind === "review-ready"
+                ? "Open this PR to read the findings. No GitHub changes."
+                : decision?.question || nextStep(i, time)),
             20000,
           ),
           decisionId: kind === "decision" ? decision?.id : undefined,
@@ -326,7 +329,14 @@ export class View {
       status: i.status,
       phase,
       displayState: column === "draft" ? "paused" : column,
-      actions: this.active && !stale ? actions(i, plan) : [],
+      actions:
+        this.active && !stale
+          ? actions(i, plan).filter(
+              (action) =>
+                !this.reviewOnly ||
+                (action === "review" && ref?.url === this.reviewOnly.url),
+            )
+          : [],
       attention,
       pullRequest,
       current,

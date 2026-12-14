@@ -91,6 +91,15 @@ export class Commands {
       throw new HttpError(400, "Invalid command. Check the v1 schema.");
     const { hostId, commandId, action: a } = input as Command;
     if (hostId !== this.view.hostId) conflict("Wrong host");
+    const pin = this.view.reviewOnly;
+    if (
+      pin &&
+      (a.kind !== "review" || a.url !== pin.url || a.headSha !== pin.headSha)
+    )
+      throw new HttpError(
+        403,
+        "This host only reviews the selected PR revision",
+      );
     const digest = hash(input),
       j = this.view.journal;
     const previous = j.receipt(commandId);

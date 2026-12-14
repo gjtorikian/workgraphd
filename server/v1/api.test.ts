@@ -24,7 +24,7 @@ let tmp: Scratch,
 let server: ChildProcess | undefined;
 let base: string, headers: Record<string, string>, hostId: string;
 const cli = fileURLToPath(new URL("../../bin/workgraphd", import.meta.url));
-function start(active = false) {
+function start(active = false, env: NodeJS.ProcessEnv = {}) {
   const child = spawn(
     process.execPath,
     [cli, "serve", active ? "--active" : "--observer"],
@@ -36,13 +36,14 @@ function start(active = false) {
         WORKGRAPHD_PORT: String(port),
         WORKGRAPHD_SANDBOX: tmp.root,
         PATH: tmp.root + ":" + process.env.PATH,
+        ...env,
       },
     },
   );
   return child;
 }
-async function up(active = false) {
-  const child = (server = start(active));
+async function up(active = false, env: NodeJS.ProcessEnv = {}) {
+  const child = (server = start(active, env));
   let error = "";
   child.stderr!.on("data", (x) => (error += x));
   await new Promise<void>((resolve, reject) => {
@@ -351,32 +352,34 @@ it("holds partial session lines and preserves only allowlisted public messages",
   j.close();
 });
 
-it("resolves, reviews, records structured output and deduplicates one PR head without writing to GitHub", async () => {
-  const { execFileSync } = await import("node:child_process");
-  execFileSync("git", ["init", "-q", dir]);
-  execFileSync("git", [
-    "-C",
-    dir,
-    "remote",
-    "add",
-    "origin",
-    "https://github.com/example/demo.git",
-  ]);
-  const url = "https://github.com/example/demo/pull/91";
-  const head = "a".repeat(40);
-  const pr = JSON.stringify({
-    url,
-    number: 91,
-    headRefName: "topic",
-    headRepositoryOwner: { login: "example" },
-    headRepository: { name: "demo" },
-    headRefOid: head,
-    state: "OPEN",
-    title: "Example",
-  });
-  fs.writeFileSync(
-    path.join(tmp.root, "gh"),
-    `#!/bin/sh
+it.each([false, true])(
+  "resolves and deduplicates one PR without writing to GitHub (review only %s)",
+  async (isolated) => {
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("git", ["init", "-q", dir]);
+    execFileSync("git", [
+      "-C",
+      dir,
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/example/demo.git",
+    ]);
+    const url = "https://github.com/example/demo/pull/91";
+    const head = "a".repeat(40);
+    const pr = JSON.stringify({
+      url,
+      number: 91,
+      headRefName: "topic",
+      headRepositoryOwner: { login: "example" },
+      headRepository: { name: "demo" },
+      headRefOid: head,
+      state: "OPEN",
+      title: "Example",
+    });
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/bin/sh
 echo "$1 $2" >> "${tmp.root}/gh.log"
 case "$1 $2" in
 "pr list"|"pr view") echo '${pr}' ;;
@@ -384,57 +387,122 @@ case "$1 $2" in
 *) exit 1;;
 esac
 `,
-  );
-  fs.writeFileSync(
-    path.join(tmp.root, "pi"),
-    `#!/bin/sh
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
 echo "$*" >> "${tmp.root}/pi.log"
 echo '{"type":"tool_execution_start","toolName":"read","toolCallId":"x","args":{"path":"example.ts"}}'
 echo '{"type":"tool_execution_end","toolName":"read","toolCallId":"x","result":{"content":[{"type":"text","text":"OK"}]}}'
 echo '{"type":"message_end","message":{"role":"assistant","model":"fake","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"One finding"}]}}'
 `,
-  );
-  await up(true);
-  const targets = await get(
-    "/review-targets?headRepository=example%2Fdemo&branch=topic",
-  );
-  expect(targets).toEqual([{ projectId: "demo", url, headSha: head }]);
-  const action = { ...targets[0], kind: "review" };
-  expect(
-    (
-      await post({
-        hostId,
-        commandId: randomUUID(),
-        action: { ...action, headSha: "b".repeat(40) },
-      })
-    ).status,
-  ).toBe(409);
-  const reply = await post({ hostId, commandId: randomUUID(), action });
-  expect(reply.status, JSON.stringify(reply.body)).toBe(200);
-  const pathToCard = "/projects/demo/issues/" + reply.body.results[0].issueId;
-  let d = await get(pathToCard);
-  for (let n = 0; n < 60 && !d.review; n++) {
-    await wait(50);
-    d = await get(pathToCard);
-  }
-  check("Detail", d);
-  expect(d.review).toBe("One finding");
-  expect(d.issue.pullRequest.headSha).toBe(head);
-  const page = await get("/traces/" + d.executions[0].traceId + "/events");
-  check("EventPage", page);
-  expect(
-    page.events.some((e: any) => e.kind === "tool-end" && e.toolCallId === "x"),
-  ).toBe(true);
-  expect(JSON.stringify(page)).not.toContain("private");
-  const again = await post({ hostId, commandId: randomUUID(), action });
-  expect(again.body.results.at(-1).outcome).toBe("review-done");
-  const args = fs.readFileSync(path.join(tmp.root, "pi.log"), "utf8");
-  expect(args.match(/--no-session/g)).toHaveLength(1);
-  expect(args).toContain("--no-extensions --no-mcp --tools read,grep,find,ls");
-  expect(fs.readFileSync(path.join(tmp.root, "gh.log"), "utf8")).not.toMatch(
-    /merge|review/,
-  );
-}, 15000);
+    );
+    await up(
+      true,
+      isolated
+        ? {
+            WORKGRAPHD_REVIEW_URL: url,
+            WORKGRAPHD_REVIEW_HEAD: head,
+            WORKGRAPH_STORE: "repo",
+          }
+        : {},
+    );
+    if (isolated) {
+      expect((await get("/meta")).commands).toEqual(["review"]);
+      const snap = await get("/work");
+      const pending = snap.issues.find((i: any) => i.target.issueId === id);
+      expect(pending.actions).toEqual([]);
+      for (const action of [
+        {
+          kind: "answer",
+          target: pending.target,
+          decisionId: "d17",
+          instructions: "Wrong project",
+        },
+        {
+          kind: "start-coordinator",
+          projectId: "demo",
+          version: snap.projects[0].version,
+        },
+        { kind: "review", projectId: "demo", url: url + "1", headSha: head },
+      ])
+        expect(
+          (await post({ hostId, commandId: randomUUID(), action })).status,
+        ).toBe(403);
+      expect(fs.existsSync(path.join(tmp.root, "pi.log"))).toBe(false);
+      expect(fs.existsSync(path.join(tmp.root, "gh.log"))).toBe(false);
+    }
+    const targets = await get(
+      "/review-targets?headRepository=example%2Fdemo&branch=topic",
+    );
+    expect(targets).toEqual([{ projectId: "demo", url, headSha: head }]);
+    const action = { ...targets[0], kind: "review" };
+    expect(
+      (
+        await post({
+          hostId,
+          commandId: randomUUID(),
+          action: { ...action, headSha: "b".repeat(40) },
+        })
+      ).status,
+    ).toBe(isolated ? 403 : 409);
+    const reply = await post({ hostId, commandId: randomUUID(), action });
+    expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+    const pathToCard = "/projects/demo/issues/" + reply.body.results[0].issueId;
+    let d = await get(pathToCard);
+    for (let n = 0; n < 60 && !d.review; n++) {
+      await wait(50);
+      d = await get(pathToCard);
+    }
+    check("Detail", d);
+    expect(d.review).toBe("One finding");
+    if (isolated) {
+      expect(d.issue.actions).toEqual(["review"]);
+      for (const action of [
+        {
+          kind: "merge",
+          target: d.issue.target,
+          headSha: head,
+          confirmed: true,
+        },
+        {
+          kind: "review-again",
+          target: d.issue.target,
+          projectId: "demo",
+          url,
+          headSha: head,
+        },
+      ]) {
+        const unsafe = await post({
+          hostId,
+          commandId: randomUUID(),
+          action,
+        });
+        expect(unsafe.status).toBe(403);
+      }
+    }
+    expect(d.issue.pullRequest.headSha).toBe(head);
+    const page = await get("/traces/" + d.executions[0].traceId + "/events");
+    check("EventPage", page);
+    expect(
+      page.events.some(
+        (e: any) => e.kind === "tool-end" && e.toolCallId === "x",
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(page)).not.toContain("private");
+    const again = await post({ hostId, commandId: randomUUID(), action });
+    expect(again.body.results.at(-1).outcome).toBe("review-done");
+    const args = fs.readFileSync(path.join(tmp.root, "pi.log"), "utf8");
+    expect(args.match(/--no-session/g)).toHaveLength(1);
+    expect(args).toContain(
+      "--no-extensions --no-mcp --tools read,grep,find,ls",
+    );
+    expect(fs.readFileSync(path.join(tmp.root, "gh.log"), "utf8")).not.toMatch(
+      /merge|review/,
+    );
+  },
+  15000,
+);
 
 it("keeps each public block once and respects project metadata-only history", () => {
   const j = new Journal(":memory:", () => {}, new Set(["limited"])),
