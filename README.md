@@ -62,7 +62,14 @@ Run these commands in the source checkout with the development dependencies inst
 
 ```sh
 node --import tsx scripts/rehearse.mjs "$(command -v workg)"
-node --import tsx scripts/rehearse.mjs "$(command -v workg)" /absolute/path/to/workgraph.lua
+node --import tsx scripts/rehearse.mjs "$(command -v workg)" --rex
 ```
 
-The first command uses a disposable Git checkout, a local database, simulated GitHub and Pi processes, and a real workg client to test review, tools, answering, restart and receipt replay. The second opens a temporary session for Mac and iPhone verification. Its prompt is sent via a session-specific action. The normal palette remains bound to your regular profile. Keep the launching terminal open during the test. A canceled or unsupported prompt leaves the same Inbox running. Return retries the picker, or verifies an answer already sent from the terminal using **a** on the decision row. A terminal answer verifies receipt recovery separately from native prompt support. After checking the reconnected Inbox, press Return in the launching terminal to finish. To stop early use **q** then Return at the launcher's prompt. The launcher closes its temporary monitor and stops the test server.
+The first command uses disposable Git and SQLite data, simulated GitHub and Pi processes, and the installed client to test review, tools, answering, restart and receipt replay. The second adds Mac and iPhone checks. Run `workg rex install` after updating the CLI. The legacy argument for an absolute path to workgraph.lua still works when the file matches the installed bundle.
+
+1. Keep the launcher open and join the temporary **Workgraph rehearsal** session on both devices. In the iPhone palette, choose **Workgraph · Inspect rehearsal**. Only this action uses the temporary profile. Return in the launcher also requests the picker.
+2. Choose **Sample decision → implementer · interrupted → tool-end · check → Answer decision**. The compatibility failure is a fixture. Type an answer, cancel at the preview and confirm the sample still needs a decision. Repeat and choose **Send answer** once.
+3. Press Return in the launcher if it is waiting. It checks for an existing answer before opening a picker. After restart it verifies the receipt, exactly one answer, and the ready state. Press Esc back to the Inbox on both devices. The separate sample PR can still need attention.
+4. Press Return in the launcher to finish. To stop early, type **q** and Return at its prompt. The launcher closes its temporary monitor and stops the test server.
+
+If Rex skips a prompt, the same Inbox stays open. Pressing **a** on the sample decision tests the terminal answer path separately. Record native picker and Activity results on the phone before signing off on device support.

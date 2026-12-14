@@ -4,20 +4,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline/promises";
-import { scratch, seed, stored } from "../server/testStore.ts";
+import { query, scratch, seed, stored } from "../server/testStore.ts";
 import { closeAllStores } from "../server/store.ts";
 import { coerceFile } from "../server/registry.ts";
 import { Journal } from "../server/v1/journal.ts";
 
-const [client, bundle] = process.argv.slice(2);
-if (!client || !path.isAbsolute(client) || (bundle && !path.isAbsolute(bundle)))
+const [client, device] = process.argv.slice(2);
+if (
+  !client ||
+  !path.isAbsolute(client) ||
+  (device && device !== "--rex" && !path.isAbsolute(device))
+)
   throw Error(
-    "Provide an absolute workg binary and optionally an absolute workgraph.lua for device testing",
+    "Provide an absolute workg binary and optionally --rex for device testing",
   );
 process.umask(0o077);
 const tmp = scratch(),
@@ -128,6 +132,29 @@ async function stop() {
   }
 }
 async function rehearse() {
+  if (device) {
+    const doctor = JSON.parse(
+      run(client, ["rex", "doctor", "--json"], undefined, process.env),
+    );
+    // Older invocations supply the Lua path. Verify the installed action
+    // matches that source instead of running it as a clientless Lua script.
+    if (
+      device !== "--rex" &&
+      createHash("sha256").update(fs.readFileSync(device)).digest("hex") !==
+        doctor.bundle
+    )
+      throw Error(
+        "The supplied Lua file differs from the installed workg bundle. Rebuild workg and run workg rex install.",
+      );
+    const { actions } = JSON.parse(onRex(["actions", "--json"]));
+    if (
+      !doctor.installed ||
+      !actions.some((a) => a.name === "workgraph_rehearsal")
+    )
+      throw Error(
+        "Update workg and run workg rex install before testing native prompts.",
+      );
+  }
   const listener = createServer();
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");
@@ -260,7 +287,7 @@ async function rehearse() {
     },
   };
   let receipt;
-  if (bundle) {
+  if (device) {
     const opened = JSON.parse(
       run(client, ["--profile", profile, "rex", "open", "--json"], undefined, {
         ...process.env,
@@ -274,14 +301,6 @@ async function rehearse() {
         opened.ref === "inbox",
     );
     binding = opened;
-    write(
-      "rehearsal.lua",
-      "local install = dofile(" +
-        JSON.stringify(bundle) +
-        ")\ninstall(" +
-        [client, profile, meta.hostId].map((x) => JSON.stringify(x)).join(",") +
-        ")\n",
-    );
     reader = createInterface({ input: process.stdin, output: process.stdout });
     lines = reader[Symbol.asyncIterator]();
     const interrupt = () => reader.close();
@@ -291,16 +310,21 @@ async function rehearse() {
     console.log(
       "Join the temporary Workgraph rehearsal on Mac and iPhone (" +
         binding.session +
-        "). Keep this terminal open. Your usual palette stays on your permanent host.",
+        "). Keep this launcher open. Only Inspect rehearsal uses the sample host.",
     );
     console.log(
-      "Inspect Sample decision → implementer → check → Answer decision. Try cancel first, then Send. Alternatively press a on " +
+      "In Rex, choose Workgraph · Inspect rehearsal → Sample decision (" +
         id +
-        " in the temporary Inbox.",
+        ") → implementer · interrupted → tool-end · check → Answer decision. The compatibility failure is simulated. Cancel at the preview, then repeat and Send once.",
+    );
+    console.log(
+      "For the terminal path, select " +
+        id +
+        " in the temporary Inbox and press a. The sample PR is unrelated.",
     );
     while (!receipt) {
       const answer = await ask(
-        "Return opens the picker or verifies a terminal answer. Type q to end this rehearsal.",
+        "Press Return here to open the picker or verify an existing answer. Type q to stop.",
       );
       if (answer === "q") {
         console.log("Rehearsal stopped before verification.");
@@ -310,7 +334,7 @@ async function rehearse() {
       receipt = answered(id);
       if (receipt) {
         console.log(
-          "Found a recorded answer. Native prompt completion still requires a device check.",
+          "Found the saved answer. Skipping the picker and checking recovery.",
         );
         break;
       }
@@ -322,9 +346,7 @@ async function rehearse() {
           "do",
           "-s",
           binding.session,
-          path.join(root, "rehearsal.lua"),
-          "--action",
-          "workgraph_inspect",
+          "workgraph_rehearsal",
           "--json",
         ]);
         result = JSON.parse(output);
@@ -339,7 +361,7 @@ async function rehearse() {
         console.log(
           "No answer recorded (" +
             (result?.skipped || "no response") +
-            "). The same Inbox is still running. Reconnect and retry or answer in the Inbox.",
+            "). The same Inbox is still running. Retry from the Rex palette with Workgraph · Inspect rehearsal, or press Return here.",
         );
       }
     }
@@ -350,19 +372,27 @@ async function rehearse() {
   await stop();
   await start();
   assert.deepEqual(work(["command", receipt.commandId]), receipt);
-  if (!bundle) assert.deepEqual(work(["submit"], req), receipt);
+  if (!device) assert.deepEqual(work(["submit"], req), receipt);
   const updated = work(["inbox", "--all"]);
-  assert(
-    !updated.issues.find((x) => x.target.issueId === id).attention?.decisionId,
+  const resolved = updated.issues.find((x) => x.target.issueId === id);
+  assert.equal(resolved.phase, "ready");
+  assert(!resolved.attention?.decisionId);
+  const answers = query(
+    dir,
+    "SELECT issue_id FROM comments WHERE text LIKE 'workgraph-lease decision-provided %'",
   );
+  assert.equal(answers.length, 1, "Expected exactly one decision answer");
+  assert.equal(answers[0].issue_id, id);
   assert(updated.projects[0].autoPaused);
   assert(work(["tools", ref]).events.some((e) => e.toolCallId === "read-1"));
   console.log(
-    "Passed exact PR resolution, review, tools, decision, receipt recovery, history and coordinator pause after restart.",
+    "Passed exact PR resolution, review, tools, one recorded answer, receipt recovery, history and coordinator pause after restart.",
   );
   if (reader)
     await ask(
-      "Check the refreshed Inbox on both devices. Press Return to close the temporary Inbox and stop its server.",
+      "In Rex, press Esc back to the Inbox on both devices. " +
+        id +
+        " should be ready. The sample PR can still need attention. Press Return here to close this rehearsal.",
     );
 }
 try {
