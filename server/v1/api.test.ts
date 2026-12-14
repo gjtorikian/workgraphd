@@ -1,0 +1,471 @@
+import { it, expect, beforeEach, afterEach, describe } from "vitest";
+import { scratch, seed, stored, type Scratch } from "../testStore.ts";
+import { Journal, hash } from "./journal.ts";
+import { Observer, eventsOf } from "./observer.ts";
+import { validator } from "./commands.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { setTimeout as wait } from "node:timers/promises";
+import WebSocket from "ws";
+import { findDatabase, closeAllStores, addComment } from "../store.ts";
+import { coerceFile } from "../registry.ts";
+import { fileURLToPath } from "node:url";
+
+let tmp: Scratch,
+  dir: string,
+  id: string,
+  old: string,
+  plan: string,
+  port: number;
+let server: ChildProcess | undefined;
+let base: string, headers: Record<string, string>, hostId: string;
+const cli = fileURLToPath(new URL("../../bin/workgraphd", import.meta.url));
+function start(active = false) {
+  const child = spawn(
+    process.execPath,
+    [cli, "serve", active ? "--active" : "--observer"],
+    {
+      env: {
+        ...process.env,
+        WORKGRAPHD_CONFIG_DIR: tmp.root,
+        WORKGRAPHD_STATE_DIR: path.join(tmp.root, "state"),
+        WORKGRAPHD_PORT: String(port),
+        WORKGRAPHD_SANDBOX: tmp.root,
+        PATH: tmp.root + ":" + process.env.PATH,
+      },
+    },
+  );
+  return child;
+}
+async function up(active = false) {
+  const child = (server = start(active));
+  let error = "";
+  child.stderr!.on("data", (x) => (error += x));
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.on("data", (line) => {
+      if (String(line).includes("http://")) resolve();
+    });
+    child.once("exit", () => reject(Error("Unexpected exit " + error)));
+  });
+  const p = JSON.parse(
+    fs.readFileSync(path.join(tmp.root, "profile.json"), "utf8"),
+  );
+  hostId = p.hostId;
+  base = p.endpoint;
+  headers = {
+    authorization: "Bearer " + fs.readFileSync(p.tokenPath, "utf8").trim(),
+    "content-type": "application/json",
+  };
+}
+async function stop() {
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const done = once(server, "exit");
+    server.kill();
+    await done;
+  }
+  server = undefined;
+}
+const get = (route: string) =>
+  fetch(base + route, { headers }).then((r) => r.json()) as Promise<any>;
+const post = async (body: unknown) => {
+  const res = await fetch(base + "/commands", {
+    headers,
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: (await res.json()) as any };
+};
+function check(schema: string, body: unknown) {
+  const test = validator(schema);
+  expect(test(body), JSON.stringify(test.errors)).toBe(true);
+}
+beforeEach(async () => {
+  tmp = scratch();
+  dir = tmp.repo("demo");
+  const listener = createServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  port = (listener.address() as { port: number }).port;
+  listener.close();
+  const decision = {
+    workgraph_phase: "escalated",
+    workgraph_lifecycle_version: 1,
+    workgraph_decision_pending: true,
+    workgraph_decision_id: "d17",
+    workgraph_decision_question: "Keep v1 working?",
+  };
+  id = seed(dir, { title: "Format", status: "blocked", metadata: decision });
+  const url = "https://github.com/example/demo/pull/12";
+  old = seed(dir, {
+    title: "Merged",
+    metadata: {
+      ...decision,
+      workgraph_phase: "escalated",
+      workgraph_lifecycle_version: 1,
+      pwui_source_url: url,
+    },
+  });
+  plan = seed(dir, {
+    title: "Plan",
+    metadata: {
+      workgraph_phase: "plan_review",
+      workgraph_lifecycle_version: 1,
+    },
+  });
+  addComment(
+    dir,
+    plan,
+    'workgraph-plan plan {"steps":[{"description":"Add tests"}]}',
+  );
+  const config = coerceFile({
+    projects: [{ id: "demo", path: dir, name: "Demo" }],
+    checks: { demo: { command: "true", setup: null } },
+  });
+  fs.writeFileSync(
+    path.join(tmp.root, "registry.json"),
+    JSON.stringify(config),
+  );
+  const at = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(tmp.root, "pull-requests.json"),
+    JSON.stringify({
+      pullRequests: [{ url, state: "MERGED", mergedAt: at, checkedAt: at }],
+    }),
+  );
+  for (const bin of ["pi", "gh"])
+    fs.writeFileSync(
+      path.join(tmp.root, bin),
+      "#!/bin/sh\ntouch '" + tmp.root + "/spawned'\nexit 1\n",
+      { mode: 0o700 },
+    );
+});
+afterEach(async () => {
+  await stop();
+  tmp.cleanup();
+});
+describe("boot and control", () => {
+  it("observes without jobs or store writes, checks auth and refuses a second owner", async () => {
+    closeAllStores();
+    const file = findDatabase(dir)!,
+      before = fs.readFileSync(file);
+    await up();
+    expect((await fetch(base + "/work")).status).toBe(401);
+    expect(
+      (
+        await fetch(base + "/work", {
+          headers: { ...headers, origin: "https://wrong.invalid" },
+        })
+      ).status,
+    ).toBe(403);
+    const snap = await get("/work");
+    check("Snapshot", snap);
+    expect(
+      snap.issues.filter((i: any) => i.attention?.kind === "decision"),
+    ).toHaveLength(1);
+    expect(
+      snap.issues.every(
+        (i: any) => i.target.issueId !== old && !i.actions.length,
+      ),
+    ).toBe(true);
+    expect((await post({})).status).toBe(403);
+    expect((await once(start(true), "exit"))[0]).not.toBe(0);
+    const ws = new WebSocket(base.replace("http:", "ws:") + "/changes", {
+      headers,
+    });
+    const frame = JSON.parse(String((await once(ws, "message"))[0]));
+    check("Change", frame);
+    expect(frame.topic).toBe("ready");
+    ws.close();
+    await stop();
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+  }, 15000);
+  it("serializes two devices, persists a stopped project, and recovers the same receipt", async () => {
+    await up(true);
+    const snap = await get("/work");
+    check("Snapshot", snap);
+    const archived = (await get("/work?include=all")).issues.find(
+      (i: any) => i.target.issueId === old,
+    );
+    expect(archived.displayState).toBe("done");
+    expect(archived.attention).toBeUndefined();
+    expect(archived.actions).not.toContain("answer");
+    const issue = snap.issues.find((i: any) => i.target.issueId === id);
+    const stopResult = await post({
+      hostId,
+      commandId: randomUUID(),
+      action: {
+        kind: "stop-coordinator",
+        projectId: "demo",
+        version: snap.projects[0].version,
+      },
+    });
+    expect(stopResult.body.state).toBe("applied");
+    const req = {
+      hostId,
+      commandId: randomUUID(),
+      action: {
+        kind: "answer",
+        decisionId: "d17",
+        target: issue.target,
+        instructions: "Keep v1",
+      },
+    };
+    expect(
+      (await post({ ...req, action: { ...req.action, extra: "bad" } })).status,
+    ).toBe(400);
+    const [a, b] = await Promise.all([
+      post(req),
+      post({ ...req, commandId: randomUUID() }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    const applied = a.status === 200 ? a : b;
+    check("Receipt", applied.body);
+    expect(applied.body.warnings[0]).toContain("stopped");
+    expect(stored(dir, id).metadata.workgraph_decision_pending).toBe(false);
+    const target = snap.issues.find((i: any) => i.target.issueId === plan);
+    const approval = {
+      kind: "approve-plan",
+      target: target.target,
+      planId: target.attention.planId,
+    };
+    expect(
+      (
+        await post({
+          hostId,
+          commandId: randomUUID(),
+          action: { ...approval, planId: "other" },
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (await post({ hostId, commandId: randomUUID(), action: approval }))
+        .status,
+    ).toBe(200);
+    expect(stored(dir, plan).metadata.workgraph_plan_approved).toBe(true);
+    await stop();
+    await up(true);
+    expect((await get("/work")).projects[0].autoPaused).toBe(true);
+    expect(
+      (await post({ ...req, commandId: applied.body.commandId })).body,
+    ).toEqual(applied.body);
+    expect(
+      (
+        await post({
+          ...req,
+          action: { ...req.action, instructions: "Changed" },
+        })
+      ).body.code,
+    ).toBe("id_conflict");
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+  }, 15000);
+});
+it("replays past the activity ring, distinguishes roles, retires old cursors and guards unknown commands", () => {
+  const file = path.join(tmp.root, "state.db");
+  let j = new Journal(file, () => {});
+  const key = {
+    projectId: "p",
+    issueId: id,
+    runId: "r",
+    executionId: "e",
+    role: "reviewer",
+  };
+  const at = new Date(Date.now() - 3 * 86400000).toISOString();
+  const row = {
+    at,
+    kind: "message",
+    summary: "\u001b[2J token=ghp_abcdefghijkl",
+  };
+  const t = j.append(key, row, "working", "0");
+  for (let n = 1; n < 255; n++)
+    j.append(key, { ...row, summary: String(n) }, "working", String(n));
+  j.append({ ...key, executionId: "e2" }, row, "failed");
+  j.append({ ...key, runId: "r2" }, row, "finished");
+  const cmd = randomUUID();
+  j.reserve(
+    {
+      hostId: "h",
+      commandId: cmd,
+      state: "pending",
+      summary: "pending",
+      results: [],
+      warnings: [],
+    },
+    "digest",
+    "scope",
+  );
+  j.close();
+  j = new Journal(file, () => {});
+  j.append(key, row, "working", "0");
+  expect(j.executions("p", id)).toHaveLength(3);
+  const page = j.page(t, 0, 100);
+  check("EventPage", page);
+  expect(page.events[0].summary).not.toMatch(/ghp_|\x1b/);
+  expect(j.page(t, 100, 500).events).toHaveLength(155);
+  expect(j.receipt(cmd)?.body.state).toBe("unknown");
+  expect(j.unknown()).toHaveLength(1);
+  j.prune(Date.now());
+  expect(() => j.page(t, 0, 1)).toThrow("expired");
+  j.append(key, row, "working", "0");
+  expect(j.page(t, 255, 1).events).toEqual([]);
+  j.close();
+});
+it("holds partial session lines and preserves only allowlisted public messages", () => {
+  const key = {
+    projectId: "demo",
+    issueId: id,
+    runId: "r",
+    executionId: "e",
+    role: "implementer",
+  };
+  const j = new Journal(":memory:", () => {}),
+    o = new Observer(j);
+  const root = path.join(tmp.piHome, "sessions");
+  fs.mkdirSync(root);
+  const file = path.join(root, "demo.jsonl");
+  const msg = {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "Public" },
+      ],
+    },
+  };
+  fs.writeFileSync(file, JSON.stringify(msg) + "\n" + JSON.stringify(msg));
+  o.read(key, file);
+  o.read(key, file);
+  const t = hash("demo", id, "r", "e");
+  expect(j.page(t, 0, 100).events).toHaveLength(1);
+  fs.appendFileSync(file, "\n");
+  o.read(key, file);
+  expect(j.page(t, 0, 100).events).toHaveLength(2);
+  expect(JSON.stringify(eventsOf(msg))).not.toContain("private");
+  const link = path.join(root, "link.jsonl");
+  fs.symlinkSync(file, link);
+  expect(() => o.read(key, link)).toThrow();
+  j.close();
+});
+
+it("resolves, reviews, records structured output and deduplicates one PR head without writing to GitHub", async () => {
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", [
+    "-C",
+    dir,
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/example/demo.git",
+  ]);
+  const url = "https://github.com/example/demo/pull/91";
+  const head = "a".repeat(40);
+  const pr = JSON.stringify({
+    url,
+    number: 91,
+    headRefName: "topic",
+    headRepositoryOwner: { login: "example" },
+    headRepository: { name: "demo" },
+    headRefOid: head,
+    state: "OPEN",
+    title: "Example",
+  });
+  fs.writeFileSync(
+    path.join(tmp.root, "gh"),
+    `#!/bin/sh
+echo "$1 $2" >> "${tmp.root}/gh.log"
+case "$1 $2" in
+"pr list"|"pr view") echo '${pr}' ;;
+"pr diff") echo "+ example" ;;
+*) exit 1;;
+esac
+`,
+  );
+  fs.writeFileSync(
+    path.join(tmp.root, "pi"),
+    `#!/bin/sh
+echo "$*" >> "${tmp.root}/pi.log"
+echo '{"type":"tool_execution_start","toolName":"read","toolCallId":"x","args":{"path":"example.ts"}}'
+echo '{"type":"tool_execution_end","toolName":"read","toolCallId":"x","result":{"content":[{"type":"text","text":"OK"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","model":"fake","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"One finding"}]}}'
+`,
+  );
+  await up(true);
+  const targets = await get(
+    "/review-targets?headRepository=example%2Fdemo&branch=topic",
+  );
+  expect(targets).toEqual([{ projectId: "demo", url, headSha: head }]);
+  const action = { ...targets[0], kind: "review" };
+  expect(
+    (
+      await post({
+        hostId,
+        commandId: randomUUID(),
+        action: { ...action, headSha: "b".repeat(40) },
+      })
+    ).status,
+  ).toBe(409);
+  const reply = await post({ hostId, commandId: randomUUID(), action });
+  expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+  const pathToCard = "/projects/demo/issues/" + reply.body.results[0].issueId;
+  let d = await get(pathToCard);
+  for (let n = 0; n < 60 && !d.review; n++) {
+    await wait(50);
+    d = await get(pathToCard);
+  }
+  check("Detail", d);
+  expect(d.review).toBe("One finding");
+  expect(d.issue.pullRequest.headSha).toBe(head);
+  const page = await get("/traces/" + d.executions[0].traceId + "/events");
+  check("EventPage", page);
+  expect(
+    page.events.some((e: any) => e.kind === "tool-end" && e.toolCallId === "x"),
+  ).toBe(true);
+  expect(JSON.stringify(page)).not.toContain("private");
+  const again = await post({ hostId, commandId: randomUUID(), action });
+  expect(again.body.results.at(-1).outcome).toBe("review-done");
+  const args = fs.readFileSync(path.join(tmp.root, "pi.log"), "utf8");
+  expect(args.match(/--no-session/g)).toHaveLength(1);
+  expect(args).toContain("--no-extensions --no-mcp --tools read,grep,find,ls");
+  expect(fs.readFileSync(path.join(tmp.root, "gh.log"), "utf8")).not.toMatch(
+    /merge|review/,
+  );
+}, 15000);
+
+it("keeps each public block once and respects project metadata-only history", () => {
+  const j = new Journal(":memory:", () => {}, new Set(["limited"])),
+    o = new Observer(j);
+  const x = {
+    issueId: id,
+    workflowRunId: "r",
+    executionId: "e",
+    role: "reviewer",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Details" },
+        {
+          type: "toolCall",
+          name: "read",
+          id: "c1",
+          arguments: { path: "/example" },
+        },
+      ],
+    },
+  };
+  for (const p of ["limited", "full"]) {
+    o.child(p, x);
+    o.child(p, x);
+    const trace = j.page(hash(p, id, "r", "e"), 0, 10);
+    expect(trace.events.map((e) => e.summary)).toEqual(
+      p === "limited"
+        ? ["Metadata only", "Metadata only"]
+        : ["Details", "/example"],
+    );
+  }
+  j.close();
+});

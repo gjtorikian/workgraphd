@@ -1,0 +1,213 @@
+import { timingSafeEqual } from "node:crypto";
+import express, { type Express, type ErrorRequestHandler } from "express";
+import type { IncomingMessage, Server } from "node:http";
+import { WebSocketServer } from "ws";
+import { allCommands, View } from "./view.ts";
+import type { Commands } from "./commands.ts";
+import { clean, type Change } from "./journal.ts";
+import { HttpError } from "../httpError.ts";
+type Profile = { token: string; hostId: string; instanceId: string };
+export function transport(
+  app: Express,
+  http: Server,
+  legacy: WebSocketServer,
+  port: number,
+  profile: Profile,
+  compat: boolean,
+) {
+  const { hostId, instanceId } = profile;
+  const ws = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  let ready = false;
+  function allowed(req: IncomingMessage) {
+    const host = req.headers.host,
+      origin = req.headers.origin;
+    return (
+      ready &&
+      ["127.0.0.1:" + port, "localhost:" + port].includes(host || "") &&
+      (!origin || origin === "http://" + host)
+    );
+  }
+  const authorized = (req: IncomingMessage) => {
+    const left = Buffer.from(req.headers.authorization || ""),
+      right = Buffer.from("Bearer " + profile.token);
+    return left.length === right.length && timingSafeEqual(left, right);
+  };
+  app.disable("x-powered-by");
+  app.use((req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    if (!allowed(req))
+      return void res
+        .status(403)
+        .json({ code: "forbidden", message: "Local requests only" });
+    if (/^\/api\/v1(?:\/|$)/i.test(req.path)) {
+      if (!authorized(req))
+        return void res
+          .status(401)
+          .json({ code: "unauthorized", message: "Invalid Workgraph token" });
+    } else if (!compat)
+      return void res
+        .status(404)
+        .json({ code: "not_found", message: "Only /api/v1 is enabled" });
+    next();
+  });
+  http.on("upgrade", (req, socket, head) => {
+    const server =
+      compat && req.url === "/ws"
+        ? legacy
+        : req.url === "/api/v1/changes" && authorized(req)
+          ? ws
+          : null;
+    if (!allowed(req) || !server) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    server.handleUpgrade(req, socket, head, (client) =>
+      server.emit("connection", client, req),
+    );
+  });
+  ws.on("connection", (client) => {
+    client.on("error", () => client.terminate());
+    client.on("message", () => client.close(1008));
+    client.send(JSON.stringify({ hostId, instanceId, topic: "ready" }));
+  });
+  function change(frame: Change) {
+    if (!ready) return;
+    const data = JSON.stringify({ hostId, instanceId, ...frame });
+    for (const s of ws.clients)
+      if (s.readyState === 1) {
+        if (s.bufferedAmount > 128 * 1024) s.terminate();
+        else s.send(data);
+      }
+  }
+  return {
+    change,
+    ready: () => {
+      ready = true;
+    },
+    stop() {
+      ready = false;
+      for (const s of [...ws.clients, ...legacy.clients]) s.terminate();
+    },
+  };
+}
+function integer(n: unknown, min: number, max: number, dflt: number) {
+  if (n === undefined) return dflt;
+  if (
+    typeof n !== "string" ||
+    !/^\d+$/.test(n) ||
+    Number(n) < min ||
+    Number(n) > max
+  )
+    throw new HttpError(400, "Invalid cursor or limit");
+  return Number(n);
+}
+export function api(app: Express, v: View, c: Commands) {
+  const r = express.Router();
+  app.use("/api/v1", r);
+  const { hostId, instanceId } = v;
+  r.get("/meta", (_, res) =>
+    res.json({
+      hostId,
+      instanceId,
+      apiMajor: 1,
+      serverVersion: "0.1.0",
+      capabilities: [
+        "changes",
+        "history",
+        "review-targets",
+        v.active ? "commands" : "observer",
+      ],
+      commands: v.active ? allCommands : [],
+    }),
+  );
+  r.get("/work", (req, res) =>
+    res.json(v.snapshot(req.query.include === "all")),
+  );
+  r.get("/projects/:p/issues/:i", (req, res) =>
+    res.json(v.detail(req.params.p, req.params.i)),
+  );
+  r.get("/projects/:p/issues/:i/timeline", (req, res) => {
+    const { p, i } = req.params;
+    v.raw(p, i);
+    const start = integer(req.query.cursor, 0, Number.MAX_SAFE_INTEGER, 0),
+      limit = integer(req.query.limit, 1, 500, 100);
+    const all = v.history(p, i);
+    const entries = all.slice(start, start + limit).map((e) => ({
+      at: e.at,
+      kind: e.kind,
+      summary: clean(e.label + " " + (e.detail || "")),
+      actor: e.actor ?? undefined,
+      runId: e.workflowRunId,
+      executionId: e.executionId,
+    }));
+    res.json({
+      entries,
+      nextCursor:
+        start + limit < all.length ? String(start + limit) : undefined,
+    });
+  });
+  r.get("/traces/:id/events", (req, res) =>
+    res.json(
+      v.journal.page(
+        req.params.id,
+        integer(req.query.after, 0, Number.MAX_SAFE_INTEGER, 0),
+        integer(req.query.limit, 1, 500, 100),
+      ),
+    ),
+  );
+  r.get("/artifacts/:id", async (req, res) => {
+    const read = v.artifacts.get(req.params.id);
+    if (!read)
+      throw new HttpError(404, "Unknown artifact. Refresh issue details.");
+    res.json(await read());
+  });
+  r.get("/review-targets", async (req, res) => {
+    if (Object.values(req.query).some((x) => typeof x !== "string"))
+      throw new HttpError(400, "Invalid query");
+    res.json(await v.targets(req.query as Record<string, string>));
+  });
+  r.get("/commands/:id", (req, res) => {
+    const reply = c.lookup(req.params.id);
+    res
+      .status(reply.status >= 400 ? 200 : reply.status)
+      .json("receipt" in reply.data ? reply.data.receipt : reply.data);
+  });
+  r.post("/commands", async (req, res) => {
+    const reply = await c.submit(req.body);
+    res.status(reply.status).json(reply.data);
+  });
+  r.use((_, res) =>
+    res.status(404).json({ code: "not_found", message: "Unknown API route" }),
+  );
+  const errors: ErrorRequestHandler = (err, _, res, _next) => {
+    const status =
+      err instanceof HttpError
+        ? err.status
+        : err?.type === "entity.parse.failed"
+          ? 400
+          : 503;
+    const code =
+      err instanceof HttpError && "code" in err
+        ? err.code
+        : (
+            {
+              400: "invalid_request",
+              403: "forbidden",
+              404: "not_found",
+              409: "conflict",
+              410: "history_expired",
+            } as Record<number, string>
+          )[status] || "unavailable";
+    res.status(status).json({
+      code,
+      message:
+        err instanceof HttpError
+          ? clean(err.message)
+          : status === 400
+            ? "Invalid JSON"
+            : "Operation unavailable",
+      earliestSeq: err.earliestSeq,
+    });
+  };
+  app.use("/api/v1", errors);
+}

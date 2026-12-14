@@ -1,0 +1,613 @@
+import { execFileSync, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { attentionFor, nextStep } from "../../shared/attention.ts";
+import { columnForIssue, isMerged } from "../../shared/columns.ts";
+import { repoRuns, needsLaunch } from "../../shared/board/work.ts";
+import { haltUnconfirmed } from "../../shared/control.ts";
+import { executionForIssue, executionView } from "../../shared/execution.ts";
+import { pendingDecision } from "../../shared/decision.ts";
+import {
+  issuePullRequest,
+  parsePullRequestUrl,
+} from "../../shared/pullRequest.ts";
+import { reviewInFlight, reviewState } from "../../shared/review.ts";
+import { isReviewQueue } from "../../shared/source.ts";
+import type { Issue, RunStatus, RunSummary } from "../../shared/types.ts";
+import { collectWork } from "../work.ts";
+import { approveGuard } from "../workgraph.ts";
+import { showIssue, listComments } from "../store.ts";
+import { normalizeIssue } from "../normalize.ts";
+import { buildTimeline } from "../timeline.ts";
+import { readPlanArtifact } from "../planArtifacts.ts";
+import { latestReviewNote } from "../reviewNotes.ts";
+import { HttpError } from "../httpError.ts";
+import type { Registry } from "../registry.ts";
+import type { ProjectStore } from "../projectStore.ts";
+import type { PullRequestCache } from "../pullRequests.ts";
+import { openPulls } from "../github.ts";
+import { hash, clean, Journal } from "./journal.ts";
+
+const exec = promisify(execFile);
+export const allCommands = [
+  "create",
+  "import",
+  "review",
+  "review-again",
+  "answer",
+  "follow-up",
+  "halt",
+  "resume",
+  "approve-plan",
+  "reject-plan",
+  "close",
+  "merge",
+  "delete",
+  "start-coordinator",
+  "stop-coordinator",
+];
+export function repository(path: string) {
+  try {
+    const origin = execFileSync(
+      "git",
+      ["config", "--get", "remote.origin.url"],
+      {
+        cwd: path,
+        timeout: 2000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+    const m =
+      /^(?:(?:https?|ssh):\/\/(?:[^/]*@)?github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(
+        origin,
+      );
+    return m?.[1];
+  } catch {
+    return;
+  }
+}
+export function planAt(path: string, id: string) {
+  const last = listComments(path, id)
+    .filter((c) => c.text.startsWith("workgraph-plan plan "))
+    .at(-1);
+  if (!last) return;
+  try {
+    const data = JSON.parse(last.text.slice("workgraph-plan plan ".length));
+    const strings = (v: unknown) =>
+      v === undefined ||
+      (Array.isArray(v) && v.every((x) => typeof x === "string"));
+    const valid =
+      Array.isArray(data.steps) &&
+      data.steps.length > 0 &&
+      data.steps.every(
+        (s: any) =>
+          typeof s?.description === "string" &&
+          strings(s.targets) &&
+          (s.rationale === undefined || typeof s.rationale === "string"),
+      ) &&
+      strings(data.risks);
+    return {
+      id: hash(last.id, last.text),
+      valid,
+      text: clean(JSON.stringify(data, null, 2), 100000),
+    };
+  } catch {
+    return {
+      id: hash(last.id, last.text),
+      valid: false,
+      text: "Unreadable plan",
+    };
+  }
+}
+function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
+  if (reviewInFlight(i)) return [];
+  if (haltUnconfirmed(i)) return ["halt"];
+  const a = ["delete"];
+  // Merged questions and plans remain in the audit. The issue no longer
+  // presents those decisions, even when the stored row predates the merge.
+  if (
+    isMerged(i) &&
+    columnForIssue(i) === "done" &&
+    (pendingDecision(i) || i.phase === "plan_review")
+  )
+    return a;
+  const d = pendingDecision(i);
+  if (i.status !== "closed") a.push("halt");
+  if (d) {
+    if (d.id.trim()) a.push("answer");
+    return a;
+  }
+  a.push("follow-up");
+  const review = isReviewQueue(i) && !i.metadata.workgraph_followup_at;
+  if (!review && i.status !== "closed")
+    try {
+      approveGuard(i);
+      a.push("resume");
+    } catch {
+      /* Guard controls availability. */
+    }
+  if (i.phase === "accepted" && !i.lease?.holder && i.status !== "closed")
+    a.push("close");
+  if (i.phase === "plan_review" && plan && !i.lease?.holder) {
+    a.push("reject-plan");
+    if (plan.valid) a.push("approve-plan");
+  }
+  if (
+    review &&
+    i.status !== "closed" &&
+    issuePullRequest(i) &&
+    !["CLOSED", "MERGED"].includes(i.pullRequest?.state || "")
+  ) {
+    a.push("review");
+    if (reviewState(i)) a.push("review-again");
+    if (
+      reviewState(i) === "done" &&
+      i.metadata.workgraphd_review_head &&
+      i.metadata.workgraphd_review_head !== i.metadata.workgraphd_outdated
+    )
+      a.push("merge");
+  }
+  return a;
+}
+export class View {
+  repos = new Map<string, string>();
+  artifacts = new Map<
+    string,
+    () => Promise<{ artifact: object; text: string; truncated: boolean }>
+  >();
+  constructor(
+    readonly hostId: string,
+    readonly instanceId: string,
+    readonly active: boolean,
+    readonly registry: Registry,
+    readonly store: ProjectStore,
+    readonly status: (id: string) => RunStatus,
+    readonly cache: PullRequestCache,
+    readonly journal: Journal,
+  ) {}
+  init() {
+    for (const entry of this.registry.list()) {
+      const repo = repository(entry.path);
+      if (repo) this.repos.set(entry.id, repo);
+    }
+  }
+  entry(p: string) {
+    const v = this.registry.get(p);
+    if (!v) throw new HttpError(404, "Unknown project");
+    return v;
+  }
+  project(p: string, run = this.status(p) as RunSummary) {
+    const s = this.store.summary(p);
+    return {
+      projectId: p,
+      name: this.entry(p).name,
+      githubRepository: this.repos.get(p),
+      group: this.registry
+        .getLayout()
+        .sections.find((g) => g.projectIds.includes(p))?.name,
+      version: hash(p, run.state, run.startedAt, run.autoPaused),
+      coordinator: run.state,
+      autoPaused: !!run.autoPaused,
+      stale: !s || !!s.error,
+      refreshedAt: s?.refreshedAt ?? undefined,
+    };
+  }
+  raw(p: string, id: string) {
+    const row = showIssue(this.entry(p).path, id);
+    if (!row) throw new HttpError(404, "Issue not found");
+    const issue = normalizeIssue(row);
+    const ref = issuePullRequest(issue);
+    if (ref) issue.pullRequest = this.cache.get(ref.url);
+    return issue;
+  }
+  card(
+    p: string,
+    i: Issue,
+    run: RunSummary = this.status(p),
+    time = Date.now(),
+    stale = false,
+  ) {
+    const phase = i.phase,
+      m = i.metadata,
+      id = i.id;
+    const column = columnForIssue(i);
+    const decision = pendingDecision(i);
+    const plan =
+      phase === "plan_review" && !stale
+        ? planAt(this.entry(p).path, id)
+        : undefined;
+    const ref = issuePullRequest(i);
+    const pullRequest = ref
+      ? {
+          url: ref.url,
+          state: i.pullRequest?.state ?? "UNKNOWN",
+          headSha:
+            typeof m.workgraphd_review_head === "string"
+              ? m.workgraphd_review_head
+              : undefined,
+        }
+      : undefined;
+    const version = hash(
+      p,
+      id,
+      i.createdAt,
+      i.status,
+      phase,
+      i.description,
+      i.acceptance,
+      m.lease_epoch,
+      m.lease_holder,
+      m.workgraph_workflow_run_id,
+      m.workgraph_active_execution_id,
+      m.workgraph_halted_at,
+      haltUnconfirmed(i),
+      plan?.id,
+      decision,
+      pullRequest,
+      m.pwui_review_at,
+      m.pwui_review_state,
+      m.workgraphd_outdated,
+      m.workgraph_followup_at,
+    );
+    const reason = attentionFor(i, time);
+    const kind = reason === "decision" && !decision?.id ? "escalated" : reason;
+    const uid = this.journal.attention(
+      hash(this.hostId, p, id),
+      kind &&
+        hash(
+          kind,
+          decision?.id,
+          plan?.id,
+          m.pwui_review_at,
+          m.workgraph_halted_at,
+          m.workgraph_workflow_run_id,
+          m.lease_epoch,
+        ),
+    );
+    const outdated =
+      !!m.workgraphd_review_head &&
+      m.workgraphd_outdated === m.workgraphd_review_head;
+    const attention = kind
+      ? {
+          kind,
+          attentionId: uid,
+          summary: clean(
+            (outdated ? "Review outdated. " : "") +
+              (decision?.question || nextStep(i, time)),
+            20000,
+          ),
+          decisionId: kind === "decision" ? decision?.id : undefined,
+          planId: plan?.id,
+        }
+      : undefined;
+    const worker = executionForIssue(run, i);
+    const activeId = m.workgraph_active_execution_id;
+    const currentId = reviewInFlight(i)
+      ? m.workgraphd_review_attempt
+      : activeId || worker?.executionId;
+    let current = currentId
+      ? this.journal
+          .executions(p, id)
+          .find(
+            (e) =>
+              e.executionId === currentId &&
+              (reviewInFlight(i) || e.runId === m.workgraph_workflow_run_id),
+          )
+      : undefined;
+    if (worker && current)
+      current = {
+        ...current,
+        state: executionView(worker, time, {
+          active: true,
+          coordinator: run,
+          expiresAt: i.lease?.expiresAt,
+        }).state,
+        queuePosition: worker.queuePosition,
+      };
+    if (
+      !current &&
+      ["working", "reviewing"].includes(column) &&
+      m.workgraph_workflow_run_id &&
+      currentId
+    ) {
+      current = {
+        runId: m.workgraph_workflow_run_id,
+        executionId: currentId,
+        traceId: hash(p, id, m.workgraph_workflow_run_id, currentId),
+        role: worker?.role || "worker",
+        state: "unknown",
+        coverage: "unavailable",
+        coverageReason: "No observer for this execution",
+      };
+    }
+    return {
+      target: { projectId: p, issueId: id, version },
+      title: clean(i.title),
+      status: i.status,
+      phase,
+      displayState: column === "draft" ? "paused" : column,
+      actions: this.active && !stale ? actions(i, plan) : [],
+      attention,
+      pullRequest,
+      current,
+      unconfirmedHalt: haltUnconfirmed(i) || undefined,
+      leaseExpiresAt: i.lease?.expiresAt || undefined,
+    };
+  }
+  snapshot(all = false) {
+    const time = Date.now();
+    const work = collectWork(
+      {
+        projects: this.store.summaries(),
+        issuesFor: (p) => this.store.issuesCached(p),
+        runFor: this.status,
+      },
+      time,
+    );
+    const notices: {
+      kind: string;
+      noticeId: string;
+      summary: string;
+      projectId?: string;
+      toolCallId?: string;
+    }[] = [];
+    const projects = repoRuns(work, time).map((repo) => {
+      const { project, run } = repo,
+        p = project.id;
+      const notify = (kind: string, summary: string, toolCallId?: string) =>
+        notices.push({
+          projectId: p,
+          kind,
+          noticeId: hash(this.hostId, p, kind, run.startedAt, toolCallId),
+          summary: clean(summary),
+          toolCallId,
+        });
+      if (project.error)
+        notify(
+          "stale-store",
+          "Store unavailable. Displaying the last known state.",
+        );
+      for (const q of repo.inputs)
+        notify(
+          "coordinator-input",
+          q.questions.map((x) => x.question).join(" ") ||
+            "Coordinator waiting for input",
+          q.toolCallId,
+        );
+      if (
+        run.state === "failed-to-start" ||
+        (run.state === "exited" && run.exitCode !== 0)
+      )
+        notify("coordinator-failed", run.error || "Coordinator stopped");
+      else if (this.active && !run.autoPaused && needsLaunch(repo))
+        notify(
+          "launch-needed",
+          run.autoPaused ? "Manually stopped" : "Coordinator down",
+        );
+      return this.project(p, run);
+    });
+    if (this.journal.degraded)
+      notices.push({
+        kind: "history-degraded",
+        noticeId: "history",
+        summary: "History is incomplete. Inspect the observer.",
+      });
+    for (const u of this.journal.unknown())
+      notices.push({
+        kind: "uncertain-effect",
+        noticeId: String(u.id),
+        summary: "Inspect workg command " + u.id,
+      });
+    const runs = new Map(work.runs.map((r) => [r.projectId, r]));
+    const stale = new Set(
+      projects.filter((r) => r.stale).map((r) => r.projectId),
+    );
+    const issues = work.issues
+      .map((i) =>
+        this.card(
+          i.projectId,
+          i,
+          runs.get(i.projectId),
+          time,
+          stale.has(i.projectId),
+        ),
+      )
+      .filter((i) => all || i.displayState !== "done" || i.attention);
+    const rank = (i: (typeof issues)[number]) =>
+      i.attention?.kind === "decision"
+        ? 0
+        : i.attention
+          ? 1
+          : i.displayState === "done"
+            ? 3
+            : 2;
+    issues.sort((a, b) => rank(a) - rank(b));
+    return {
+      hostId: this.hostId,
+      instanceId: this.instanceId,
+      asOf: new Date(time).toISOString(),
+      projects,
+      issues,
+      notices,
+    };
+  }
+  history(p: string, id: string) {
+    const root = this.entry(p).path;
+    return buildTimeline(listComments(root, id));
+  }
+  detail(p: string, id: string) {
+    const root = this.entry(p).path,
+      i = this.raw(p, id);
+    const issue = this.card(p, i, undefined, Date.now(), this.project(p).stale);
+    const events = this.history(p, id);
+    const note = latestReviewNote(root, id),
+      review = note
+        ? clean(note.kind === "result" ? note.findings : note.reason, 64000)
+        : undefined;
+    const plan = planAt(root, id)?.text;
+    const artifacts: object[] = [];
+    const add = (
+      kind: string,
+      label: string,
+      key: string,
+      read: () => Promise<string>,
+      revision?: string,
+    ) => {
+      const artifact = {
+        artifactId: hash(p, id, kind, key),
+        kind,
+        label,
+        revision,
+      };
+      artifacts.push(artifact);
+      this.artifacts.set(artifact.artifactId, async () => {
+        const t = await read();
+        return {
+          artifact,
+          text: clean(t, 1048576),
+          truncated: t.length > 1048576,
+        };
+      });
+      if (this.artifacts.size > 4096)
+        this.artifacts.delete(this.artifacts.keys().next().value!);
+    };
+    if (plan) add("plan", "Plan", hash(plan), async () => plan);
+    if (review)
+      add(
+        "review",
+        "Review",
+        hash(review),
+        async () => review,
+        issue.pullRequest?.headSha,
+      );
+    if (issue.pullRequest) {
+      const url = issue.pullRequest.url;
+      add(
+        "patch",
+        "Current PR diff",
+        url,
+        async () =>
+          (
+            await exec("gh", ["pr", "diff", url, "--color", "never"], {
+              cwd: root,
+              timeout: 25000,
+              maxBuffer: 5_000_000,
+            })
+          ).stdout,
+      );
+    }
+    for (const e of events) {
+      if (e.proof)
+        add("proof", e.label, String(e.id), async () =>
+          JSON.stringify(e.proof, null, 2),
+        );
+      if (e.role === "planner" && e.id)
+        e.artifacts?.forEach((_, n) =>
+          add(
+            "plan",
+            "Planner artifact",
+            e.id + "/" + n,
+            async () => (await readPlanArtifact(root, events, e.id!, n)).text,
+          ),
+        );
+      if (
+        e.workflowRunId &&
+        e.executionId &&
+        Number.isFinite(Date.parse(e.at))
+      ) {
+        const key = {
+          projectId: p,
+          issueId: id,
+          runId: e.workflowRunId,
+          executionId: e.executionId,
+          role: e.role || "worker",
+        };
+        this.journal.observe(() =>
+          this.journal.append(
+            key,
+            {
+              at: e.at,
+              kind: "lifecycle",
+              summary: e.label + " " + (e.detail || ""),
+            },
+            e.label === "run-completed"
+              ? "finished"
+              : i.status === "closed" &&
+                  i.metadata.workgraph_active_execution_id !== e.executionId
+                ? "finished"
+                : undefined,
+            "audit-" + hash(e.id, e.at, e.label),
+          ),
+        );
+      }
+    }
+    return {
+      issue,
+      description: clean(i.description || "", 100000),
+      acceptanceCriteria: clean(i.acceptance || "", 20000),
+      plan,
+      review,
+      artifacts,
+      executions: this.journal.executions(p, id),
+    };
+  }
+  async targets(q: {
+    url?: string;
+    projectId?: string;
+    branch?: string;
+    headRepository?: string;
+  }) {
+    const ref = q.url && parsePullRequestUrl(q.url);
+    if (
+      q.url
+        ? !ref || ref.url !== q.url || q.headRepository || q.branch
+        : !q.headRepository ||
+          !q.branch ||
+          !/^[\w.-]+\/[\w.-]+$/.test(q.headRepository) ||
+          q.branch.startsWith("-")
+    )
+      throw new HttpError(
+        400,
+        "Provide an exact PR URL or headRepository and branch",
+      );
+    const results = [];
+    for (const [p, repo] of this.repos) {
+      if (
+        (q.projectId && p !== q.projectId) ||
+        (ref && ref.repository.toLowerCase() !== repo.toLowerCase())
+      )
+        continue;
+      if (
+        !ref &&
+        !q.projectId &&
+        repo.split("/")[1]?.toLowerCase() !==
+          q.headRepository!.split("/")[1]?.toLowerCase()
+      )
+        continue;
+      const entry = this.entry(p);
+      if (repository(entry.path)?.toLowerCase() !== repo.toLowerCase())
+        throw new HttpError(409, "Registered repository changed");
+      for (const pr of await openPulls(entry.path, repo, q.url, q.branch)) {
+        if (
+          !ref &&
+          pr.headRepository.toLowerCase() !== q.headRepository!.toLowerCase()
+        )
+          continue;
+        const found = this.store
+          .issuesCached(p)
+          .filter(
+            (i) =>
+              issuePullRequest(i)?.url.toLowerCase() === pr.url.toLowerCase(),
+          );
+        const row = { projectId: p, url: pr.url, headSha: pr.headSha };
+        if (!found.length) results.push(row);
+        for (const i of found)
+          results.push({
+            ...row,
+            target: this.card(p, this.raw(p, i.id)).target,
+          });
+      }
+    }
+    return results;
+  }
+}

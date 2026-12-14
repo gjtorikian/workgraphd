@@ -1,0 +1,127 @@
+{
+  "hostId": "host-a",
+  "instanceId": "boot-35",
+  "asOf": "2026-12-14T19:32:00Z",
+  "projects": [
+    {
+      "projectId": "api",
+      "name": "api",
+      "version": "control-api-2",
+      "coordinator": "stopped",
+      "autoPaused": false,
+      "stale": false,
+      "refreshedAt": "2026-12-14T19:32:00Z"
+    },
+    {
+      "projectId": "site",
+      "name": "site",
+      "version": "control-site-2",
+      "coordinator": "running",
+      "autoPaused": false,
+      "stale": false,
+      "refreshedAt": "2026-12-14T19:32:00Z"
+    },
+    {
+      "projectId": "web",
+      "name": "web",
+      "version": "control-web-2",
+      "coordinator": "running",
+      "autoPaused": false,
+      "stale": false,
+      "refreshedAt": "2026-12-14T19:32:00Z"
+    },
+    {
+      "projectId": "docs",
+      "name": "docs",
+      "version": "control-docs-2",
+      "coordinator": "running",
+      "autoPaused": false,
+      "stale": false,
+      "refreshedAt": "2026-12-14T19:32:00Z"
+    }
+  ],
+  "issues": [
+    {
+      "target": {
+        "projectId": "api",
+        "issueId": "api-42",
+        "version": "v17"
+      },
+      "title": "Change the response format",
+      "status": "blocked",
+      "phase": "escalated",
+      "displayState": "escalated",
+      "attention": {
+        "attentionId": "attention-d17",
+        "kind": "decision",
+        "summary": "Keep v1 clients working?",
+        "decisionId": "d17"
+      },
+      "actions": [
+        "answer",
+        "halt"
+      ]
+    },
+    {
+      "target": {
+        "projectId": "docs",
+        "issueId": "pr-81",
+        "version": "v2"
+      },
+      "title": "Review release notes",
+      "status": "open",
+      "phase": null,
+      "displayState": "reviewing",
+      "attention": {
+        "attentionId": "review-81-attempt-1",
+        "kind": "review-ready",
+        "summary": "One finding in the release notes."
+      },
+      "pullRequest": {
+        "url": "https://github.com/example/docs/pull/81",
+        "state": "OPEN",
+        "headSha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "actions": [
+        "follow-up",
+        "review-again",
+        "merge"
+      ]
+    },
+    {
+      "target": {
+        "projectId": "web",
+        "issueId": "ui-18",
+        "version": "v3"
+      },
+      "title": "Fix narrow navigation",
+      "status": "in_progress",
+      "phase": "implementing",
+      "displayState": "working",
+      "current": {
+        "traceId": "t-17",
+        "runId": "w3",
+        "executionId": "e18",
+        "role": "implementer",
+        "leaseEpoch": 7,
+        "state": "working",
+        "coverage": "full",
+        "lastActivityAt": "2026-12-14T19:31:48Z",
+        "summary": "Running tests"
+      },
+      "actions": [
+        "halt",
+        "follow-up"
+      ]
+    }
+  ],
+  "notices": [
+    {
+      "noticeId": "notice-site-9",
+      "kind": "coordinator-input",
+      "projectId": "site",
+      "toolCallId": "coordinator-9",
+      "summary": "Coordinator waiting for input. Inspect this process."
+    }
+  ]
+}

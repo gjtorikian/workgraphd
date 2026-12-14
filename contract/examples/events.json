@@ -1,0 +1,38 @@
+{
+  "traceId": "api-42-next-execution",
+  "events": [
+    {
+      "seq": 1,
+      "at": "2026-12-14T19:34:00Z",
+      "kind": "lifecycle",
+      "summary": "Implementation started in the retained checkout."
+    },
+    {
+      "seq": 2,
+      "at": "2026-12-14T19:34:06Z",
+      "kind": "tool-start",
+      "toolCallId": "call-11",
+      "tool": "bash",
+      "summary": "npm test"
+    },
+    {
+      "seq": 3,
+      "at": "2026-12-14T19:34:10Z",
+      "kind": "tool-end",
+      "toolCallId": "call-11",
+      "tool": "bash",
+      "summary": "One backward compatibility test failed.",
+      "outcome": "failed",
+      "durationMs": 4000
+    },
+    {
+      "seq": 4,
+      "at": "2026-12-14T19:34:17Z",
+      "kind": "message",
+      "summary": "I’ll update the v1 serializer and rerun the test."
+    }
+  ],
+  "nextAfter": 4,
+  "hasMore": false,
+  "settled": false
+}

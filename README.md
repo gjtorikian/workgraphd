@@ -1,0 +1,68 @@
+# workgraphd
+
+Local TypeScript supervisor for pi-workgraph. The workg CLI, the Rex actions and the optional bot adapter use the same authenticated v1 API. Run one supervisor on the machine with the repositories, Pi, Git and provider credentials. Rex connects clients to that machine. Keep HTTP on loopback.
+
+## First run
+
+Use Node 22.16 or newer. From a source checkout run `npm ci`, `npm run typecheck` and `npm test`. Prepend `bin/` to PATH or install the packed npm module. A standalone install needs no dashboard checkout.
+
+```sh
+# Use either a staged copy of the old registry or a fresh registration.
+workgraphd config stage "$HOME/.config/pi-workgraph-ui"
+# For a fresh registry instead, use workgraphd project add /absolute/repo Project
+workgraphd serve --observer
+```
+
+In a second terminal, use `workg doctor`, `workg inbox --all` and `workg rex install`. The observer opens project databases read-only and maintains a private index. It does no migrations, child launches, automatic reviews or write commands. It sees changes to issue stores. The registry and PR cache are snapshots, and coordinator status refers to this process. Use the original owner for live control during migration.
+
+Configuration defaults to `~/.config/workgraphd` and service state defaults to `~/.local/state/workgraphd`, respecting XDG directories. Override with WORKGRAPHD_CONFIG_DIR and WORKGRAPHD_STATE_DIR. The daemon creates profile.json, a local token, a stable host identity and a SQLite journal. Protect these directories. The profile contains the token path. Never copy credentials to a phone or a public repo. Configuration can include a private .env file. Preserve WORKGRAPH_STORE, PI_CODING_AGENT_DIR and the original Git and Pi settings.
+
+## macOS service
+
+Run after initializing the directories. Use the permanent absolute location of the daemon.
+
+```sh
+plist="$HOME/Library/LaunchAgents/com.workgraph.workgraphd.plist"
+umask 077
+python3 scripts/launch-agent.py --node "$(command -v node)" \
+  --daemon "$HOME/.local/lib/workgraphd/bin/workgraphd" \
+  --config "$HOME/.config/workgraphd" --state "$HOME/.local/state/workgraphd" \
+  --port 4520 > "$plist"
+plutil -lint "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+launchctl print "gui/$(id -u)/com.workgraph.workgraphd"
+# Stop before offline administration or replacement
+launchctl bootout "gui/$(id -u)/com.workgraph.workgraphd"
+```
+
+The agent writes service.log and service.err under the state directory. Reconnect via Rex after login. A service restart does not depend on the terminal staying open.
+
+## Operation
+
+Run offline commands after draining and stopping this service. Every administrator takes the profile lock.
+
+- `inspect` reports stores, issues and leases. `backup NEW_DIRECTORY` snapshots the registry, PR cache and databases using the SQLite backup API and verifies their integrity. Also preserve service state, Pi settings, proofs, attachments, retained worktrees, refs, manifests and bot state separately.
+- `config export`, `config check FILE` and `config apply FILE` validate and replace a registry while preserving the previous copy. The check reports changed sections. Protect exported settings.
+- `project add PATH [NAME]`, `project remove ID`, `project group ID NAME`, `project pause ID`, `project unpause ID` and `attachment add ID FILE` manage registrations, coordinator auto-start and images. A coordinator pause does not suspend other automation.
+- `serve --active` enables automation and commands on port 4517. Drain and disable the old owner and restarter first. Reconcile stale leases and interrupted effects, test backups, preserve manual coordinator stops and use an isolated single-project registry for the canary. An active service starts automation immediately. `--legacy` additionally enables the old unauthenticated loopback routes for temporary compatibility. Keep it off unless needed.
+- In tests only, a different active port requires an explicit WORKGRAPHD_SANDBOX containing every repository and resolved database. Isolate configuration, state, Pi and external executables too. A port number alone does not isolate a project.
+- Check a lost reply with `workg command UUID`. Pending receipts become unknown on restart. Verify effects against the work store, Git and the provider before using `workgraphd reconcile UUID EVIDENCE` offline. This records your resolution and unlocks the affected scope. It never retries the operation.
+
+## History and tests
+
+The v1 contract lives in [contract](contract). The journal holds redacted event previews for up to 30 days or 1 GiB of event bodies with periodic pruning. Receipt keys, trace identity and expiration markers persist separately. Use WORKGRAPHD_METADATA_ONLY with comma-separated project IDs to suppress new event previews for those projects. Existing history and underlying issue artifacts remain. Redaction is best effort. Treat the journal as private. Public summaries and tool events depend on executor support. Missing data is explicit. The structured Pi review runner uses read-only tools and limits patch size to 100 KB.
+
+Run `node --import tsx scripts/benchmark.mjs /absolute/path/to/workg` to exercise a disposable registry. The supervisor, shared projections and their existing tests originate from pi-workgraph-ui at f12f08f under the included MIT license. The transition module in shared/plan-review.ts is pinned from pi-workgraph. Keep it synchronized when changing plan policy.
+
+For a migration rehearsal, run `node --import tsx scripts/verify-restore.mjs BACKUP_DIRECTORY LEGACY_CHECKOUT /absolute/path/to/workg` from this checkout. It restores the database snapshots into a temporary directory, verifies integrity, reads them with the observer and compares identity, status, column, attention, actionable decisions and PR state with the legacy reader. It exercises neither external providers nor worktree recovery.
+
+## Rehearse the operator flow
+
+Run these commands in the source checkout with the development dependencies installed.
+
+```sh
+node --import tsx scripts/rehearse.mjs "$(command -v workg)"
+node --import tsx scripts/rehearse.mjs "$(command -v workg)" /absolute/path/to/workgraph.lua
+```
+
+The first command uses a disposable Git checkout, a local database, simulated GitHub and Pi processes, and a real workg client to test review, tools, answering, restart and receipt replay. The second opens a temporary session for Mac and iPhone verification. Its prompt is sent via a session-specific action. The normal palette remains bound to your regular profile. Follow the instructions in the launching terminal. Keep the temporary Command shell unused and close only the temporary session once the test is complete.

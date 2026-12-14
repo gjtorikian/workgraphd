@@ -1,0 +1,46 @@
+{
+  "name": "workgraphd",
+  "version": "0.1.0",
+  "description": "Local supervisor and operator API for pi-workgraph",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "start": "bin/workgraphd serve",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "dotenv": "^17.4.2",
+    "express": "^5.1.0",
+    "tsx": "^4.19.2",
+    "ws": "^8.18.0",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  },
+  "bin": {
+    "workgraphd": "bin/workgraphd"
+  },
+  "files": [
+    "bin",
+    "server",
+    "shared",
+    "contract",
+    "scripts/launch-agent.py",
+    "!**/*.test.ts",
+    "!server/testStore.ts",
+    "!server/fixtures",
+    "!shared/board/fixtures.ts"
+  ]
+}

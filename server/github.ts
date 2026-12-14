@@ -1,0 +1,878 @@
+/**
+ * GitHub adapter. Everything here goes through the `gh` CLI, and all of it is
+ * about a link somebody already has:
+ *
+ *  1. One pasted issue/PR link (`parseGithubUrl` + `fetchGithubUrlItems`),
+ *     resolved to an importable item. This runs when an import is asked for —
+ *     by a human in the Import dialog or by an outside tool calling the same
+ *     endpoint — and never on this server's own initiative.
+ *  2. The status of one linked pull request (`fetchGithubPullRequest`), and
+ *     the background poller that asks it for the PRs the board's cards point
+ *     at, so a merged PR stops looking open.
+ *  3. The approval and the merge of one linked pull request
+ *     (`mergeGithubPullRequest`). This is the only write, and it runs only
+ *     when a person presses Merge on a review card.
+ *  4. The commits of one linked pull request that merged
+ *     (`fetchPullRequestCommits`), read one time to grade the work that
+ *     opened it (server/outcomes.ts).
+ *
+ * Nothing here lists a repository's issues or pull requests. Deciding what
+ * work exists upstream, and when to bring it in, is not this tool's job.
+ *
+ * The subprocess seam is injectable (`setGhRunner`) because tests must never
+ * spawn.
+ */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import {
+  parsePullRequestStatus,
+  parsePullRequestUrl,
+} from "../shared/pullRequest.ts";
+import type { PullRequestStatus } from "../shared/types.ts";
+import type { SourceItem } from "./imports.ts";
+import type { RegistryEntry } from "./registry.ts";
+import { HttpError } from "./workgraph.ts";
+
+const execFileAsync = promisify(execFile);
+
+/** `gh` talks to the network; bound how long one call may take. */
+const GH_TIMEOUT_MS = 30_000;
+const GH_MAX_BUFFER = 16 * 1024 * 1024;
+
+/**
+ * Default interval between pull request checks; `PWUI_GH_POLL_MS` overrides
+ * it. Each check costs one GitHub API call per linked PR that has not merged,
+ * and a merge does not need to show up faster than this.
+ */
+export const DEFAULT_POLL_MS = 600_000;
+/** Boot is busy enough without a fleet-wide `gh` sweep on top of it. */
+const WARMUP_MS = 5_000;
+/**
+ * Repos checked at once. Each linked PR is a `gh` invocation against the
+ * network, so this bounds sockets and processes rather than CPU.
+ */
+const POLL_CONCURRENCY = 3;
+
+// ---------------------------------------------------------------------------
+// gh
+// ---------------------------------------------------------------------------
+
+export class GhError extends Error {
+  constructor(
+    message: string,
+    readonly args: string[],
+    readonly stderr = "",
+    readonly code: string | number | undefined = undefined,
+  ) {
+    super(message);
+    this.name = "GhError";
+  }
+}
+
+/** Test seam: run a `gh` invocation without the child process. */
+export type GhRunner = (cwd: string, args: string[]) => Promise<string>;
+
+/**
+ * Every gh child this process started. execFile's timeout is enforced by the
+ * Node parent, so a child that outlives us has nothing left to time it out.
+ */
+const liveChildren = new Set<import("node:child_process").ChildProcess>();
+
+const defaultGhRunner: GhRunner = async (cwd, args) => {
+  let child: import("node:child_process").ChildProcess | undefined;
+  try {
+    const pending = execFileAsync("gh", args, {
+      cwd,
+      timeout: GH_TIMEOUT_MS,
+      maxBuffer: GH_MAX_BUFFER,
+      killSignal: "SIGKILL",
+    });
+    child = pending.child;
+    if (child) liveChildren.add(child);
+    const { stdout } = await pending;
+    return stdout;
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException & {
+      stdout?: string;
+      stderr?: string;
+      killed?: boolean;
+    };
+    if (err.code === "ENOENT") {
+      throw new GhError(
+        "gh is not installed or not on PATH",
+        args,
+        "",
+        "ENOENT",
+      );
+    }
+    if (err.killed) {
+      throw new GhError(
+        `gh ${args[0] ?? ""} timed out after ${Math.round(GH_TIMEOUT_MS / 1000)}s`,
+        args,
+        err.stderr ?? "",
+        err.code,
+      );
+    }
+    const stderr = (err.stderr ?? "").trim();
+    throw new GhError(
+      stderr ? firstLine(stderr) : `gh ${args[0] ?? ""} failed`,
+      args,
+      err.stderr ?? "",
+      err.code,
+    );
+  } finally {
+    if (child) liveChildren.delete(child);
+  }
+};
+
+let ghRunner: GhRunner = defaultGhRunner;
+
+/** Swap the gh runner (tests). Returns the previous one. */
+export function setGhRunner(next: GhRunner): GhRunner {
+  const prev = ghRunner;
+  ghRunner = next;
+  return prev;
+}
+
+/** Query a specific linked PR; absence from an open-list page proves nothing. */
+export async function fetchGithubPullRequest(
+  cwd: string,
+  url: string,
+): Promise<PullRequestStatus> {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) throw new Error("Invalid GitHub PR URL");
+  const raw = JSON.parse(
+    await ghRunner(cwd, [
+      "pr",
+      "view",
+      ref.url,
+      "--json",
+      "url,state,mergedAt",
+    ]),
+  );
+  const status = parsePullRequestStatus({
+    ...raw,
+    checkedAt: new Date().toISOString(),
+  });
+  if (!status || status.url.toLowerCase() !== ref.url.toLowerCase())
+    throw new Error(`GitHub returned an invalid status for ${ref.url}`);
+  return status;
+}
+
+/** One commit of a pull request, as far as an outcome needs it. */
+export interface PullRequestCommit {
+  sha: string;
+  /** When the commit was written. A rebase keeps it; the commit date moves. */
+  authoredAt: string;
+  /** Two or more is a merge: the base branch brought in, not a fix. */
+  parents: number;
+}
+
+/** One commit per line: sha, author date, number of parents. */
+const COMMITS_JQ =
+  ".[] | [.sha, .commit.author.date, (.parents | length)] | @tsv";
+
+/**
+ * The commits of one linked pull request, oldest first. GitHub lists at most
+ * 250 of them.
+ *
+ * A reply that cannot be read throws. So does an empty reply: a pull request
+ * has a commit, and "no commits" must never read as "no commit after
+ * delivery".
+ */
+export async function fetchPullRequestCommits(
+  cwd: string,
+  url: string,
+): Promise<PullRequestCommit[]> {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) throw new Error("Invalid GitHub PR URL");
+  const number = ref.url.slice(ref.url.lastIndexOf("/") + 1);
+  const out = await ghRunner(cwd, [
+    "api",
+    `repos/${ref.repository}/pulls/${number}/commits?per_page=100`,
+    "--paginate",
+    "--jq",
+    COMMITS_JQ,
+  ]);
+  const commits: PullRequestCommit[] = [];
+  for (const line of out.split("\n")) {
+    if (!line.trim()) continue;
+    const [sha, authoredAt, parents] = line.split("\t");
+    const count = Number(parents);
+    if (
+      !sha ||
+      !/^[0-9a-f]{7,64}$/i.test(sha) ||
+      !authoredAt ||
+      !Number.isFinite(Date.parse(authoredAt)) ||
+      !Number.isInteger(count) ||
+      count < 0
+    )
+      throw new Error(`GitHub returned an unreadable commit for ${ref.url}`);
+    commits.push({ sha, authoredAt, parents: count });
+  }
+  if (commits.length === 0)
+    throw new Error(`GitHub listed no commits for ${ref.url}`);
+  return commits;
+}
+
+function firstLine(text: string): string {
+  const line = text.split("\n").find((l) => l.trim().length > 0);
+  return (line ?? text).trim();
+}
+
+function messageOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function detailOf(e: unknown): string {
+  const stderr =
+    e && typeof e === "object"
+      ? ((e as { stderr?: unknown }).stderr ?? "")
+      : "";
+  return `${messageOf(e)}\n${typeof stderr === "string" ? stderr : ""}`;
+}
+
+/** gh absent entirely — the one failure that is permanent within a process. */
+export function isGhMissing(e: unknown): boolean {
+  const code =
+    e && typeof e === "object" ? (e as { code?: unknown }).code : undefined;
+  if (code === "ENOENT") return true;
+  return /\bENOENT\b|not on PATH|not installed/i.test(messageOf(e));
+}
+
+/** Not logged in. Transient by nature — the human may `gh auth login` mid-run.
+ * `\bauth\b` rather than a bare substring so an ordinary failure mentioning an
+ * "author" is not mistaken for a credentials problem. */
+export function isGhAuthFailure(e: unknown): boolean {
+  return /\bauth\b|authenticat|not logged in|log in to|credential/i.test(
+    detailOf(e),
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * `gh <thing> view --json` answers a bare object; an array is accepted too, so
+ * a gh that wraps its reply does not read as "nothing came back".
+ */
+function parseGhRows(out: string, what: string): Record<string, unknown>[] {
+  const trimmed = out.trim();
+  if (!trimmed) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new GhError(`gh ${what} returned unparseable JSON`, [what]);
+  }
+  if (Array.isArray(parsed)) return parsed.filter(isRecord);
+  return isRecord(parsed) ? [parsed] : [];
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/**
+ * Map one gh row to an importable item. The ref is what a later import of the
+ * same link is recognized by, so it is built from the repo and number in the
+ * link itself, never from anything gh was free to omit.
+ */
+function toSourceItem(
+  repo: string,
+  number: number,
+  row: Record<string, unknown>,
+  kind: "issue" | "pr",
+): SourceItem {
+  const title = text(row.title).trim() || `${repo}#${number}`;
+  const url =
+    text(row.url) ||
+    `https://github.com/${repo}/${kind === "pr" ? "pull" : "issues"}/${number}`;
+  const body = text(row.body) || null;
+  return kind === "pr"
+    ? {
+        source: "github",
+        ref: `github-pr:${repo}#${number}`,
+        url,
+        title: `Review PR #${number}: ${title}`,
+        body,
+        reviewQueue: true,
+      }
+    : {
+        source: "github",
+        ref: `github:${repo}#${number}`,
+        url,
+        title,
+        body,
+      };
+}
+
+// ---------------------------------------------------------------------------
+// One pasted link
+// ---------------------------------------------------------------------------
+
+/** A GitHub issue or PR link a human pasted into the import box. */
+export interface GithubUrlRef {
+  owner: string;
+  /** Just the name, not owner/name. */
+  repo: string;
+  number: number;
+  kind: "issue" | "pull";
+  /** The original input, which is also what gh is handed to resolve. */
+  url: string;
+}
+
+/** PR links are usually copied from whichever tab the human was reading; the
+ * unit of work is still the PR. */
+const PR_SUBPAGES = new Set(["files", "commits", "checks", "conflicts"]);
+
+/**
+ * Classify a pasted link: an issue or PR URL, or null for everything else —
+ * a repo root, a blob path, a discussion, another host. Query strings, hashes
+ * (`#issuecomment-...`), and a trailing slash all ride along on real pastes
+ * and are ignored.
+ */
+export function parseGithubUrl(url: string): GithubUrlRef | null {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (parsed.hostname.toLowerCase().replace(/^www\./, "") !== "github.com") {
+    return null;
+  }
+
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const [owner, repo, section, rawNumber, ...rest] = segments;
+  if (!owner || !repo || !rawNumber) return null;
+  const kind =
+    section === "issues" ? "issue" : section === "pull" ? "pull" : null;
+  if (!kind) return null;
+  if (!/^[0-9]+$/.test(rawNumber)) return null;
+  const number = Number(rawNumber);
+  if (number <= 0) return null;
+  // Anything past the number is only tolerable on a PR sub-tab. An issue with
+  // a trailing path is not a shape GitHub serves, so it is not a link we know.
+  if (rest.length > 0) {
+    const suffix = rest[0];
+    if (kind !== "pull" || rest.length > 1 || !suffix) return null;
+    if (!PR_SUBPAGES.has(suffix)) return null;
+  }
+
+  return { owner, repo, number, kind, url: trimmed };
+}
+
+/** The repo sections a human actually pastes, and what each one really is.
+ * `issues` and `pull` are absent on purpose — those are the importable shapes,
+ * and their failures get a more specific reason below. */
+const GITHUB_SECTIONS: Record<string, string> = {
+  pulls: "the pull request list",
+  discussions: "a discussion",
+  blob: "a file",
+  tree: "a directory",
+  commit: "a commit",
+  commits: "the commit history",
+  compare: "a diff",
+  actions: "an Actions run",
+  releases: "a release",
+  wiki: "a wiki page",
+  projects: "a GitHub project board",
+  milestone: "a milestone",
+  labels: "a label",
+};
+
+/**
+ * Why a github.com URL cannot be imported, or null when the URL is not
+ * GitHub's at all. Same contract as describeLinearUrl: only consulted after
+ * `parseGithubUrl` has said no, so a non-null answer is always a dead end.
+ */
+export function describeGithubUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.hostname.toLowerCase().replace(/^www\./, "") !== "github.com") {
+    return null;
+  }
+
+  const shapes = "paste an issue (/issues/12) or a pull request (/pull/7)";
+  const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
+  const [owner, repo, section, rawNumber, ...rest] = segments;
+  if (!owner) return `That is the github.com home page — ${shapes}`;
+  if (!repo) return `That is a GitHub user or org page — ${shapes}`;
+  if (!section)
+    return `That is the ${owner}/${repo} repository root — ${shapes}`;
+
+  const named = GITHUB_SECTIONS[section];
+  if (named) return `That is ${named}, not a unit of work — ${shapes}`;
+
+  if (section === "issues" || section === "pull") {
+    const label = section === "pull" ? "pull request" : "issue";
+    const article = section === "pull" ? "a" : "an";
+    if (!rawNumber) {
+      return `That is the ${label} list — ${shapes}`;
+    }
+    if (!/^[0-9]+$/.test(rawNumber) || Number(rawNumber) <= 0) {
+      return `"${rawNumber}" is not ${article} ${label} number — ${shapes}`;
+    }
+    // Past the number, only a PR sub-tab is tolerable; the unit of work is
+    // still the PR itself, so the fix is to drop the suffix.
+    const suffix = rest[0];
+    if (section === "issues") {
+      return `An issue link should end at its number — drop "/${rest.join("/")}"`;
+    }
+    return (
+      `"/${suffix}" is not a pull request tab this understands — drop ` +
+      `everything after the number, or use ${[...PR_SUBPAGES].sort().join(", ")}`
+    );
+  }
+
+  return `That is a GitHub link, but not an issue or pull request — ${shapes}`;
+}
+
+/** Prefer gh's own stderr — it explains 404s and auth far better than Node's
+ * "Command failed" wrapper does. */
+function ghFailureDetail(e: unknown): string {
+  const raw =
+    e && typeof e === "object" ? (e as { stderr?: unknown }).stderr : undefined;
+  const stderr = typeof raw === "string" ? raw.trim() : "";
+  return stderr ? firstLine(stderr) : messageOf(e);
+}
+
+/**
+ * Resolve one pasted link through gh, as exactly one importable item.
+ *
+ * `cwd` is the project directory only so gh runs somewhere sensible — the URL
+ * identifies the repo on its own, so a link to a repo the human has not cloned
+ * still resolves. gh failing at all is a 502: someone is waiting on this path,
+ * and there is nothing to degrade to.
+ */
+export async function fetchGithubUrlItems(
+  ref: GithubUrlRef,
+  cwd: string,
+): Promise<SourceItem[]> {
+  const kind = ref.kind === "pull" ? "pr" : "issue";
+  let rows: Record<string, unknown>[];
+  try {
+    const out = await ghRunner(cwd, [
+      kind,
+      "view",
+      ref.url,
+      "--json",
+      "number,title,body,url",
+    ]);
+    rows = parseGhRows(out, `${kind} view`);
+  } catch (e) {
+    throw new HttpError(502, `gh ${kind} view failed: ${ghFailureDetail(e)}`);
+  }
+
+  // The URL already carries the number, so a reply that omits it still maps to
+  // the right ref.
+  return [
+    toSourceItem(`${ref.owner}/${ref.repo}`, ref.number, rows[0] ?? {}, kind),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// The Merge button
+// ---------------------------------------------------------------------------
+
+/** How GitHub joins a pull request to its base branch. */
+export type MergeMethod = "merge" | "squash" | "rebase";
+
+const MERGE_METHODS: Record<string, MergeMethod> = {
+  MERGE: "merge",
+  SQUASH: "squash",
+  REBASE: "rebase",
+};
+
+/** What `mergeGithubPullRequest` did. */
+export interface MergeOutcome {
+  /** Null when the pull request was merged before the request. */
+  method: MergeMethod | null;
+  /** True when this request put an approval on the pull request. */
+  approved: boolean;
+}
+
+/** GitHub takes no approval from the author of a pull request. */
+const OWN_PULL_REQUEST = /approve your own pull request/i;
+
+/** gh puts a mark before its own failure line; the reason follows it. */
+function ghRefusal(e: unknown): string {
+  return ghFailureDetail(e).replace(/^[X✗!]\s+/, "");
+}
+
+/**
+ * The merge method that GitHub's own Merge button shows this person for the
+ * repo. Without a terminal, `gh pr merge` does not choose one.
+ */
+function mergeMethodOf(row: Record<string, unknown> | undefined) {
+  const preferred = MERGE_METHODS[text(row?.viewerDefaultMergeMethod)];
+  if (preferred) return preferred;
+  if (row?.squashMergeAllowed === true) return "squash";
+  if (row?.mergeCommitAllowed === true) return "merge";
+  if (row?.rebaseMergeAllowed === true) return "rebase";
+  return null;
+}
+
+/**
+ * Approve one pull request and merge it, as the person whose `gh` this is.
+ *
+ * It never uses the administrator override: when a rule of the repo or a
+ * failed check stops the merge, GitHub's reason comes back as a 502. An
+ * approval that GitHub took before it refused the merge stays on the pull
+ * request.
+ */
+export async function mergeGithubPullRequest(
+  cwd: string,
+  url: string,
+  expectedHead?: string,
+): Promise<MergeOutcome> {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) throw new HttpError(400, "Invalid GitHub PR URL");
+
+  let pr: Record<string, unknown> | undefined;
+  let repo: Record<string, unknown> | undefined;
+  try {
+    const [prOut, repoOut] = await Promise.all([
+      ghRunner(cwd, [
+        "pr",
+        "view",
+        ref.url,
+        "--json",
+        expectedHead
+          ? "state,isDraft,reviewDecision,headRefOid"
+          : "state,isDraft,reviewDecision",
+      ]),
+      ghRunner(cwd, [
+        "repo",
+        "view",
+        ref.repository,
+        "--json",
+        "viewerDefaultMergeMethod,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
+      ]),
+    ]);
+    pr = parseGhRows(prOut, "pr view")[0];
+    repo = parseGhRows(repoOut, "repo view")[0];
+  } catch (e) {
+    throw new HttpError(
+      502,
+      `GitHub did not answer about ${ref.label}: ${ghRefusal(e)}`,
+    );
+  }
+
+  // Someone merged it on GitHub first. There is nothing left to do here.
+  if (pr?.state === "MERGED") return { method: null, approved: false };
+  if (pr?.state === "CLOSED")
+    throw new HttpError(409, `${ref.label} is closed. GitHub cannot merge it.`);
+  if (pr?.isDraft === true)
+    throw new HttpError(
+      409,
+      `${ref.label} is a draft. Mark it ready for review on GitHub first.`,
+    );
+  if (expectedHead && pr?.headRefOid !== expectedHead)
+    throw new HttpError(409, "Pull request changed");
+  const method = mergeMethodOf(repo);
+  if (!method)
+    throw new HttpError(
+      502,
+      `GitHub did not say how ${ref.repository} merges pull requests.`,
+    );
+
+  // A second approval adds nothing, so one that is there is enough.
+  let approved = false;
+  if (pr?.reviewDecision !== "APPROVED") {
+    try {
+      await ghRunner(
+        cwd,
+        expectedHead
+          ? [
+              "api",
+              "repos/" +
+                ref.repository +
+                "/pulls/" +
+                ref.url.split("/").at(-1) +
+                "/reviews",
+              "-f",
+              "event=APPROVE",
+              "-f",
+              "commit_id=" + expectedHead,
+            ]
+          : ["pr", "review", ref.url, "--approve"],
+      );
+      approved = true;
+    } catch (e) {
+      if (!OWN_PULL_REQUEST.test(detailOf(e)))
+        throw new HttpError(
+          502,
+          `GitHub did not take the approval of ${ref.label}: ${ghRefusal(e)}`,
+        );
+    }
+  }
+
+  try {
+    await ghRunner(cwd, [
+      "pr",
+      "merge",
+      ref.url,
+      `--${method}`,
+      ...(expectedHead ? ["--match-head-commit", expectedHead] : []),
+    ]);
+  } catch (e) {
+    throw new HttpError(
+      502,
+      `GitHub did not merge ${ref.label}: ${ghRefusal(e)}`,
+    );
+  }
+  return { method, approved };
+}
+
+/** Run `worker` over `items`, at most `limit` at a time — the bound on how
+ * many repos are asking gh something at once. */
+async function pooled<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const runners = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (cursor < items.length) {
+        const item = items[cursor++]!;
+        await worker(item);
+      }
+    },
+  );
+  await Promise.all(runners);
+}
+
+// ---------------------------------------------------------------------------
+// Linked pull requests
+// ---------------------------------------------------------------------------
+
+export interface PullRequestPollerDeps {
+  registry: { list(): RegistryEntry[] };
+  /**
+   * Refresh the status of the PRs one repo's cards link to (see
+   * server/pullRequests.ts). It asks gh nothing for a repo with no linked PR
+   * left to settle, which is what keeps a sweep over a quiet fleet free. It
+   * throws only when gh itself is unusable.
+   */
+  check: (entry: RegistryEntry) => Promise<void>;
+  /** Override the PWUI_GH_POLL_MS env default (600_000). <= 0 disables. */
+  intervalMs?: number;
+}
+
+export interface PullRequestPoller {
+  start(): void;
+  stop(): void;
+  pollOnce(): Promise<void>;
+  /** Check one repo now, between sweeps (see server/mergeCheck.ts). */
+  check(entry: RegistryEntry): Promise<void>;
+  killAll(): number;
+}
+
+export function pollIntervalFromEnv(): number {
+  const raw = process.env.PWUI_GH_POLL_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_POLL_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_POLL_MS;
+}
+
+/**
+ * The background check on pull requests the board already links to: has the
+ * PR behind this card merged, closed, or reopened?
+ *
+ * That is ALL it looks at. It does not discover work — nothing here lists a
+ * repository's issues or pull requests, and nothing here creates a card.
+ * Imports happen when someone asks for one (server/imports.ts).
+ *
+ * Its contract with the rest of the server is that it cannot make anything
+ * worse: one repo's failure never aborts the fleet, and a missing `gh`
+ * degrades to silence after one log line.
+ *
+ * The "once" in the log-once flags is once per poller. The server builds
+ * exactly one, so that is once per process; tests get a clean slate per
+ * instance instead of leaking state between cases.
+ */
+export function createPullRequestPoller(
+  deps: PullRequestPollerDeps,
+): PullRequestPoller {
+  const intervalMs = deps.intervalMs ?? pollIntervalFromEnv();
+  let warmup: ReturnType<typeof setTimeout> | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let sweeping: Promise<void> | null = null;
+  /** gh is absent: nothing this process does will bring it back. */
+  let disabled = false;
+  let warnedAuth = false;
+
+  function stop(): void {
+    if (warmup) clearTimeout(warmup);
+    if (timer) clearInterval(timer);
+    warmup = null;
+    timer = null;
+  }
+
+  function disableForMissingGh(): void {
+    if (disabled) return;
+    disabled = true;
+    stop();
+    console.error(
+      "[pi-workgraph-ui] gh is not on PATH — pull request checks disabled",
+    );
+  }
+
+  function warnAuthOnce(): void {
+    if (warnedAuth) return;
+    warnedAuth = true;
+    console.error(
+      "[pi-workgraph-ui] gh is not authenticated — run `gh auth login` to " +
+        "enable pull request checks",
+    );
+  }
+
+  /** Check one repo. Never throws: a failure is classified and reported. */
+  async function check(entry: RegistryEntry): Promise<void> {
+    // Switched off, or gh is missing: there is nothing to ask. In a sweep,
+    // this also stops a repo queued behind the one that found gh missing.
+    if (disabled || intervalMs <= 0) return;
+    try {
+      await deps.check(entry);
+    } catch (e) {
+      // Classify before reporting: the fleet keeps sweeping in every case,
+      // but only a real per-repo failure is worth a line per tick.
+      if (isGhMissing(e)) return disableForMissingGh();
+      if (isGhAuthFailure(e)) return warnAuthOnce();
+      console.error(
+        `[pi-workgraph-ui] Pull request check failed for ${entry.name}:`,
+        messageOf(e),
+      );
+    }
+  }
+
+  async function sweep(): Promise<void> {
+    if (disabled || intervalMs <= 0) return;
+    await pooled(deps.registry.list(), POLL_CONCURRENCY, check);
+  }
+
+  /** Overlapping callers join the running sweep rather than doubling it — a
+   * manual trigger landing on top of the interval must not double the gh
+   * load. */
+  function pollOnce(): Promise<void> {
+    if (sweeping) return sweeping;
+    const run = sweep().finally(() => {
+      sweeping = null;
+    });
+    sweeping = run;
+    return run;
+  }
+
+  function start(): void {
+    if (disabled || warmup || timer || intervalMs <= 0) return;
+    warmup = setTimeout(() => {
+      warmup = null;
+      void pollOnce().catch(() => undefined);
+      timer = setInterval(() => {
+        void pollOnce().catch(() => undefined);
+      }, intervalMs);
+      timer.unref?.();
+    }, WARMUP_MS);
+    warmup.unref?.();
+  }
+
+  return {
+    start,
+    stop,
+    pollOnce,
+    check,
+    /** Kill every gh child this process started. Called on shutdown. */
+    killAll(): number {
+      const count = liveChildren.size;
+      for (const child of liveChildren) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone; nothing to do.
+        }
+      }
+      liveChildren.clear();
+      return count;
+    },
+  };
+}
+
+export async function openPulls(
+  cwd: string,
+  repo: string,
+  url?: string,
+  branch?: string,
+) {
+  const fields =
+    "url,state,headRefOid,headRefName,headRepository,headRepositoryOwner";
+  const raw = await ghRunner(
+    cwd,
+    url
+      ? ["pr", "view", url, "--json", fields]
+      : [
+          "pr",
+          "list",
+          "-R",
+          repo,
+          "--state",
+          "open",
+          "--limit",
+          "100",
+          "--head",
+          branch!,
+          "--json",
+          fields,
+        ],
+  );
+  const rows = parseGhRows(raw, "pr resolution");
+  return rows.flatMap((row) => {
+    const ref = parsePullRequestUrl(text(row.url));
+    if (
+      !ref ||
+      ref.repository.toLowerCase() !== repo.toLowerCase() ||
+      row.state !== "OPEN" ||
+      (url && ref.url.toLowerCase() !== url.toLowerCase()) ||
+      (branch && row.headRefName !== branch) ||
+      !/^([\da-f]{40}|[\da-f]{64})$/.test(text(row.headRefOid))
+    )
+      return [];
+    const owner = (row.headRepositoryOwner as { login?: string })?.login;
+    const name = (row.headRepository as { name?: string })?.name;
+    return [
+      {
+        url: ref.url,
+        headSha: text(row.headRefOid),
+        headRepository: owner + "/" + name,
+      },
+    ];
+  });
+}
+export async function headFor(cwd: string, url: string) {
+  const p = parsePullRequestUrl(url);
+  if (!p) throw new HttpError(422, "Invalid PR");
+  const found = await openPulls(cwd, p.repository, p.url);
+  if (found.length !== 1)
+    throw new HttpError(409, "Expected an open pull request");
+  return found[0]!.headSha;
+}
+export async function reviewPatch(cwd: string, url: string, head: string) {
+  const patch = await ghRunner(cwd, ["pr", "diff", url, "--color", "never"]);
+  if (!patch || Buffer.byteLength(patch) > 100_000)
+    throw new HttpError(422, "Review needs a non-empty patch under 100 KB");
+  if ((await headFor(cwd, url)) !== head)
+    throw new HttpError(409, "PR changed before review");
+  return patch;
+}

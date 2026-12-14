@@ -1,0 +1,13 @@
+{
+  "code": "stale_decision",
+  "message": "The selected decision is no longer pending.",
+  "receipt": {
+    "hostId": "host-a",
+    "commandId": "550e8400-e29b-41d4-a716-446655440002",
+    "state": "rejected",
+    "summary": "No answer was applied.",
+    "results": [],
+    "warnings": []
+  },
+  "recovery": "Reload the issue and inspect its current state."
+}

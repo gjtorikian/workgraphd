@@ -1,0 +1,595 @@
+openapi: 3.1.0
+info:
+  title: Workgraph operator API
+  version: 1.0.0-draft.1
+  description: Proposed v1 contract for the local supervisor. See contract.md for concurrency and migration rules.
+servers:
+  - url: http://127.0.0.1:4517/api/v1
+security:
+  - operator: []
+paths:
+  /meta:
+    get:
+      operationId: getMeta
+      summary: Identify the current host and its supported commands
+      responses:
+        '200':
+          description: Version and capabilities
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Meta' }
+        default: { $ref: '#/components/responses/Error' }
+  /work:
+    get:
+      operationId: getWork
+      summary: Read the cross-project snapshot
+      parameters:
+        - in: query
+          name: include
+          schema: { type: string, enum: [current, all], default: current }
+      responses:
+        '200':
+          description: Open work, pending results and notices, optionally including completed items
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Snapshot' }
+              examples:
+                inbox: { externalValue: examples/work.json }
+        default: { $ref: '#/components/responses/Error' }
+  /projects/{projectId}/issues/{issueId}:
+    parameters:
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Issue' }
+    get:
+      operationId: getIssue
+      summary: Inspect the request, plan, review and execution history
+      responses:
+        '200':
+          description: Detail with all retained attempt summaries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Detail' }
+        default: { $ref: '#/components/responses/Error' }
+  /projects/{projectId}/issues/{issueId}/timeline:
+    parameters:
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Issue' }
+    get:
+      operationId: getTimeline
+      summary: Page through the durable audit history
+      parameters:
+        - in: query
+          name: cursor
+          schema: { $ref: '#/components/schemas/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Ordered audit records. Absence of nextCursor means the end of this page set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEntry' }
+                  nextCursor: { $ref: '#/components/schemas/Id' }
+        default: { $ref: '#/components/responses/Error' }
+  /traces/{traceId}/events:
+    get:
+      operationId: getEvents
+      summary: Read events for one execution after an exclusive cursor
+      parameters:
+        - in: path
+          name: traceId
+          required: true
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: after
+          schema: { type: integer, minimum: 0, default: 0 }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Oldest first. A live tail resumes from nextAfter.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventPage' }
+              examples:
+                check: { externalValue: examples/events.json }
+        '410': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /artifacts/{artifactId}:
+    get:
+      operationId: getArtifact
+      summary: Read a registered text artifact by opaque handle
+      parameters:
+        - in: path
+          name: artifactId
+          required: true
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Metadata and bounded content after validation and redaction
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [artifact, text, truncated]
+                properties:
+                  artifact: { $ref: '#/components/schemas/Artifact' }
+                  text: { type: string, maxLength: 1048576 }
+                  truncated: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+  /changes:
+    get:
+      operationId: subscribeToChanges
+      summary: Upgrade to a WebSocket for invalidation hints
+      description: Authenticated upgrade. Server sends ready first, then Change frames. No client commands or replay.
+      x-server-frame: { $ref: '#/components/schemas/Change' }
+      responses:
+        '101': { description: Switching protocols to WebSocket }
+        '426': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /review-targets:
+    get:
+      operationId: resolveReviewTargets
+      summary: Resolve a PR without creating work
+      description: Supply url alone or both headRepository and branch. projectId optionally narrows either query.
+      parameters:
+        - in: query
+          name: url
+          schema: { $ref: '#/components/schemas/PullUrl' }
+        - in: query
+          name: headRepository
+          schema: { type: string, pattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' }
+        - in: query
+          name: branch
+          schema: { type: string, minLength: 1 }
+        - in: query
+          name: projectId
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Open PRs in registered base projects matching the exact query
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [projectId, url, headSha]
+                  properties:
+                    projectId: { $ref: '#/components/schemas/Id' }
+                    url: { $ref: '#/components/schemas/PullUrl' }
+                    headSha: { $ref: '#/components/schemas/Sha' }
+                    target: { $ref: '#/components/schemas/Target' }
+        default: { $ref: '#/components/responses/Error' }
+  /commands:
+    post:
+      operationId: submitCommand
+      summary: Submit a typed command with a stable caller-generated UUID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Command' }
+            examples:
+              answer: { externalValue: examples/answer.json }
+      responses:
+        '200': { $ref: '#/components/responses/Receipt' }
+        '202':
+          description: A pending intent exists. Check its receipt before reporting any effects.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Receipt' }
+                  - properties:
+                      state: { const: pending }
+        '409':
+          description: Stale version, decision, host, PR head or conflicting request ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                stale: { externalValue: examples/stale.json }
+        default: { $ref: '#/components/responses/Error' }
+  /commands/{commandId}:
+    get:
+      operationId: getCommand
+      summary: Recover a receipt after a lost response
+      parameters:
+        - in: path
+          name: commandId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { $ref: '#/components/responses/Receipt' }
+        default: { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    operator:
+      type: http
+      scheme: bearer
+  parameters:
+    Project:
+      in: path
+      name: projectId
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    Issue:
+      in: path
+      name: issueId
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    Limit:
+      in: query
+      name: limit
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+  responses:
+    Error:
+      description: Operator error with optional recovery information
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Receipt:
+      description: Inspect state and per-target results before reporting success
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Receipt' }
+          examples:
+            decision: { externalValue: examples/applied.json }
+  schemas:
+    Id:
+      type: string
+      minLength: 1
+      maxLength: 512
+      pattern: '^[^\s\u0000-\u001F\u007F]+$'
+    Time: { type: string, format: date-time }
+    Text: { type: string, minLength: 1, maxLength: 20000, pattern: '\S' }
+    Sha: { type: string, pattern: '^([a-f0-9]{40}|[a-f0-9]{64})$' }
+    PullUrl:
+      type: string
+      format: uri
+      pattern: '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$'
+    Meta:
+      type: object
+      required: [hostId, instanceId, apiMajor, serverVersion, capabilities, commands]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        instanceId: { $ref: '#/components/schemas/Id' }
+        apiMajor: { type: integer, const: 1 }
+        serverVersion: { type: string }
+        capabilities: { type: array, items: { type: string }, uniqueItems: true }
+        commands: { type: array, items: { type: string }, uniqueItems: true }
+    Project:
+      type: object
+      required: [projectId, name, version, coordinator, autoPaused, stale]
+      properties:
+        projectId: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        version: { $ref: '#/components/schemas/Id' }
+        githubRepository: { type: string, description: Canonical base owner/repository }
+        coordinator: { type: string, enum: [starting, running, stopping, stopped, exited, failed-to-start] }
+        autoPaused: { type: boolean }
+        stale: { type: boolean }
+        refreshedAt: { $ref: '#/components/schemas/Time' }
+    Snapshot:
+      type: object
+      required: [hostId, instanceId, asOf, projects, issues, notices]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        instanceId: { $ref: '#/components/schemas/Id' }
+        asOf: { $ref: '#/components/schemas/Time' }
+        projects: { type: array, items: { $ref: '#/components/schemas/Project' } }
+        issues: { type: array, items: { $ref: '#/components/schemas/Issue' } }
+        notices: { type: array, items: { $ref: '#/components/schemas/Notice' } }
+    Notice:
+      type: object
+      required: [noticeId, kind, summary]
+      properties:
+        noticeId: { $ref: '#/components/schemas/Id' }
+        projectId: { $ref: '#/components/schemas/Id' }
+        toolCallId: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [coordinator-input, coordinator-failed, launch-needed, stale-store, history-degraded, uncertain-effect] }
+        summary: { type: string }
+    Target:
+      type: object
+      additionalProperties: false
+      required: [projectId, issueId, version]
+      properties:
+        projectId: { $ref: '#/components/schemas/Id' }
+        issueId: { $ref: '#/components/schemas/Id' }
+        version: { $ref: '#/components/schemas/Id' }
+    Issue:
+      type: object
+      required: [target, title, status, phase, displayState, actions]
+      properties:
+        target: { $ref: '#/components/schemas/Target' }
+        title: { type: string }
+        status: { type: string, enum: [open, in_progress, blocked, closed] }
+        phase:
+          type: [string, 'null']
+          enum: [draft, ready, planning, plan_review, implementing, reviewing, revising, verifying, accepted, escalated, null]
+        displayState: { type: string, enum: [paused, ready, working, reviewing, done, escalated] }
+        actions:
+          type: array
+          uniqueItems: true
+          items: { type: string }
+          description: Currently eligible command kinds. Client must also support the kind.
+        attention: { $ref: '#/components/schemas/Attention' }
+        pullRequest:
+          type: object
+          required: [url, state]
+          properties:
+            url: { $ref: '#/components/schemas/PullUrl' }
+            state: { type: string, enum: [OPEN, CLOSED, MERGED, UNKNOWN] }
+            headSha: { $ref: '#/components/schemas/Sha' }
+        current: { $ref: '#/components/schemas/Execution' }
+        unconfirmedHalt: { type: boolean }
+        leaseExpiresAt: { $ref: '#/components/schemas/Time' }
+    Attention:
+      type: object
+      required: [attentionId, kind, summary]
+      properties:
+        attentionId: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [decision, plan, escalated, interrupted, review-ready, review-failed, unreviewed, draft, halted, delivered] }
+        summary: { type: string }
+        decisionId: { $ref: '#/components/schemas/Id' }
+        planId: { $ref: '#/components/schemas/Id' }
+      if:
+        properties:
+          kind: { const: decision }
+      then:
+        required: [decisionId]
+      else:
+        not:
+          required: [decisionId]
+    Detail:
+      type: object
+      required: [issue, executions, artifacts]
+      properties:
+        issue: { $ref: '#/components/schemas/Issue' }
+        description: { type: string }
+        acceptanceCriteria: { type: string }
+        plan: { type: string }
+        review: { type: string }
+        executions: { type: array, items: { $ref: '#/components/schemas/Execution' } }
+        artifacts: { type: array, items: { $ref: '#/components/schemas/Artifact' } }
+    Artifact:
+      type: object
+      required: [artifactId, kind, label]
+      properties:
+        artifactId: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [plan, patch, check, review, proof] }
+        label: { type: string }
+        revision: { type: string }
+        traceId: { $ref: '#/components/schemas/Id' }
+    AuditEntry:
+      type: object
+      required: [at, kind, summary]
+      properties:
+        at: { $ref: '#/components/schemas/Time' }
+        kind: { type: string }
+        summary: { type: string }
+        actor: { type: string }
+        runId: { $ref: '#/components/schemas/Id' }
+        executionId: { $ref: '#/components/schemas/Id' }
+        artifactIds: { type: array, items: { $ref: '#/components/schemas/Id' } }
+    Execution:
+      type: object
+      required: [traceId, runId, role, state, coverage]
+      properties:
+        traceId: { $ref: '#/components/schemas/Id' }
+        runId: { $ref: '#/components/schemas/Id', description: Workflow run ID or daemon-assigned PR review attempt ID }
+        executionId: { $ref: '#/components/schemas/Id' }
+        leaseEpoch: { type: integer, minimum: 0 }
+        role: { type: string }
+        model: { type: string }
+        thinkingLevel: { type: string }
+        state: { type: string, enum: [requested, accepted, queued, starting, working, quiet, succeeded, failed, interrupted, finished, unknown] }
+        coverage: { type: string, enum: [full, partial, expired, unavailable] }
+        coverageReason: { type: string }
+        startedAt: { $ref: '#/components/schemas/Time' }
+        lastActivityAt: { $ref: '#/components/schemas/Time' }
+        queuePosition: { type: integer, minimum: 1 }
+        summary: { type: string }
+    EventPage:
+      type: object
+      required: [traceId, events, nextAfter, hasMore, settled]
+      properties:
+        traceId: { $ref: '#/components/schemas/Id' }
+        events: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/Event' } }
+        nextAfter: { type: integer, minimum: 0 }
+        hasMore: { type: boolean }
+        settled: { type: boolean }
+    Event:
+      type: object
+      required: [seq, at, kind, summary]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        at: { $ref: '#/components/schemas/Time' }
+        kind: { type: string, enum: [lifecycle, progress, message, reasoning-summary, tool-start, tool-end, artifact, gap] }
+        summary: { type: string, maxLength: 4096 }
+        toolCallId: { $ref: '#/components/schemas/Id' }
+        tool: { type: string }
+        durationMs: { type: integer, minimum: 0 }
+        outcome: { type: string }
+        artifactId: { $ref: '#/components/schemas/Id' }
+        truncated: { type: boolean }
+      if:
+        properties:
+          kind: { enum: [tool-start, tool-end] }
+      then:
+        required: [toolCallId, tool]
+    Change:
+      type: object
+      required: [hostId, instanceId, topic]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        instanceId: { $ref: '#/components/schemas/Id' }
+        topic: { type: string, enum: [ready, work, trace, receipt, resync] }
+        projectId: { $ref: '#/components/schemas/Id' }
+        traceId: { $ref: '#/components/schemas/Id' }
+        commandId: { type: string, format: uuid }
+    Command:
+      type: object
+      additionalProperties: false
+      required: [hostId, commandId, action]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        commandId: { type: string, format: uuid }
+        action:
+          oneOf:
+            - { $ref: '#/components/schemas/Create' }
+            - { $ref: '#/components/schemas/Import' }
+            - { $ref: '#/components/schemas/Review' }
+            - { $ref: '#/components/schemas/Answer' }
+            - { $ref: '#/components/schemas/FollowUp' }
+            - { $ref: '#/components/schemas/IssueControl' }
+            - { $ref: '#/components/schemas/PlanDecision' }
+            - { $ref: '#/components/schemas/Merge' }
+            - { $ref: '#/components/schemas/Delete' }
+            - { $ref: '#/components/schemas/Coordinator' }
+    Create:
+      type: object
+      additionalProperties: false
+      required: [kind, projectId, description]
+      properties:
+        kind: { const: create }
+        projectId: { $ref: '#/components/schemas/Id' }
+        description: { $ref: '#/components/schemas/Text' }
+        priority: { type: integer, minimum: 0, maximum: 4 }
+    Import:
+      type: object
+      additionalProperties: false
+      required: [kind, projectId, urls]
+      properties:
+        kind: { const: import }
+        force: { type: boolean, default: false, description: Explicit duplicate creation requested by a person }
+        projectId: { $ref: '#/components/schemas/Id' }
+        urls:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string, format: uri, pattern: '^https://' }
+        instructions: { $ref: '#/components/schemas/Text' }
+    Review:
+      type: object
+      additionalProperties: false
+      required: [kind, projectId, url, headSha]
+      properties:
+        kind: { enum: [review, review-again] }
+        projectId: { $ref: '#/components/schemas/Id' }
+        url: { $ref: '#/components/schemas/PullUrl' }
+        headSha: { $ref: '#/components/schemas/Sha' }
+        target: { $ref: '#/components/schemas/Target' }
+      if:
+        properties:
+          kind: { const: review-again }
+      then:
+        required: [target]
+    Answer:
+      type: object
+      additionalProperties: false
+      required: [kind, target, decisionId, instructions]
+      properties:
+        kind: { const: answer }
+        target: { $ref: '#/components/schemas/Target' }
+        decisionId: { $ref: '#/components/schemas/Id' }
+        instructions: { $ref: '#/components/schemas/Text' }
+    FollowUp:
+      type: object
+      additionalProperties: false
+      required: [kind, target, instructions]
+      properties:
+        kind: { const: follow-up }
+        target: { $ref: '#/components/schemas/Target' }
+        instructions: { $ref: '#/components/schemas/Text' }
+    IssueControl:
+      type: object
+      additionalProperties: false
+      required: [kind, target]
+      properties:
+        kind: { enum: [halt, resume, close] }
+        target: { $ref: '#/components/schemas/Target' }
+        acceptanceCriteria: { $ref: '#/components/schemas/Text' }
+      if:
+        required: [acceptanceCriteria]
+      then:
+        properties:
+          kind: { const: resume }
+    PlanDecision:
+      type: object
+      additionalProperties: false
+      required: [kind, target, planId]
+      properties:
+        kind: { enum: [approve-plan, reject-plan] }
+        target: { $ref: '#/components/schemas/Target' }
+        planId: { $ref: '#/components/schemas/Id' }
+        feedback: { $ref: '#/components/schemas/Text' }
+      if:
+        properties:
+          kind: { const: reject-plan }
+      then:
+        required: [feedback]
+      else:
+        not:
+          required: [feedback]
+    Merge:
+      type: object
+      additionalProperties: false
+      required: [kind, target, headSha, confirmed]
+      properties:
+        kind: { const: merge }
+        target: { $ref: '#/components/schemas/Target' }
+        headSha: { $ref: '#/components/schemas/Sha' }
+        confirmed: { const: true }
+    Delete:
+      type: object
+      additionalProperties: false
+      required: [kind, target, confirmed]
+      properties:
+        kind: { const: delete }
+        target: { $ref: '#/components/schemas/Target' }
+        confirmed: { const: true }
+    Coordinator:
+      type: object
+      additionalProperties: false
+      required: [kind, projectId, version]
+      properties:
+        kind: { enum: [start-coordinator, stop-coordinator] }
+        projectId: { $ref: '#/components/schemas/Id' }
+        version: { $ref: '#/components/schemas/Id' }
+    Receipt:
+      type: object
+      required: [hostId, commandId, state, summary, results, warnings]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        commandId: { type: string, format: uuid }
+        state: { type: string, enum: [pending, applied, partial, rejected, unknown] }
+        summary: { type: string }
+        results:
+          type: array
+          items:
+            type: object
+            required: [projectId, outcome]
+            properties:
+              projectId: { $ref: '#/components/schemas/Id' }
+              issueId: { $ref: '#/components/schemas/Id' }
+              sourceRef: { type: string }
+              outcome: { type: string }
+              traceId: { $ref: '#/components/schemas/Id' }
+              started: { type: boolean }
+        warnings: { type: array, items: { type: string } }
+    Problem:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        receipt: { $ref: '#/components/schemas/Receipt' }
+        earliestSeq: { type: integer, minimum: 1 }
+        recovery: { type: string }
