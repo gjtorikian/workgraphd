@@ -9,7 +9,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline/promises";
-import { scratch, seed } from "../server/testStore.ts";
+import { scratch, seed, stored } from "../server/testStore.ts";
 import { closeAllStores } from "../server/store.ts";
 import { coerceFile } from "../server/registry.ts";
 import { Journal } from "../server/v1/journal.ts";
@@ -52,7 +52,61 @@ const work = (args, payload) =>
   );
 const write = (file, text) =>
   fs.writeFileSync(path.join(root, file), text, { mode: 0o700 });
-let child, reader;
+let child, reader, binding, lines;
+const rex =
+  process.env.WORKG_REX_BIN ||
+  "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+const onRex = (args) =>
+  run(
+    rex,
+    [
+      "--autostart=false",
+      ...(process.env.WORKG_REX_SERVER
+        ? ["-S", process.env.WORKG_REX_SERVER]
+        : []),
+      ...args,
+    ],
+    undefined,
+    process.env,
+  );
+async function ask(message) {
+  process.stdout.write(message + " ");
+  const next = await lines.next();
+  if (next.done) return "q";
+  return next.value.trim().toLowerCase();
+}
+// The script and the Inbox can both accept an answer. Only trust a durable
+// receipt that the sample decision itself recorded. A canceled picker and
+// a lost reply must never cause a second submission.
+function answered(id) {
+  const row = stored(dir, id);
+  const commandId = row.metadata.workgraphd_command;
+  if (row.metadata.workgraph_decision_pending !== false || !commandId) return;
+  const receipt = work(["command", commandId]);
+  if (receipt.state === "pending")
+    throw Error("Answer pending. Do not submit it again.");
+  return receipt;
+}
+function closeInbox() {
+  if (!binding) return;
+  try {
+    // Rex keeps an empty session after closing its last block. Only end
+    // sessions that still contain exactly our own disposable monitor.
+    const { blocks } = JSON.parse(
+      onRex(["block", "ls", "-s", binding.session, "--json"]),
+    );
+    if (blocks.length === 1 && blocks[0].block_id === binding.block) {
+      onRex(["session", "kill", binding.session]);
+    } else if (blocks.some((b) => b.block_id === binding.block)) {
+      onRex(["block", "close", "-s", binding.session, binding.block]);
+    }
+  } catch {
+    console.log(
+      "Could not close the temporary Inbox. It may already be closed.",
+    );
+  }
+  binding = undefined;
+}
 async function start() {
   child = spawn(process.execPath, [daemon, "serve", "--active"], {
     cwd: dir,
@@ -207,17 +261,19 @@ async function rehearse() {
   };
   let receipt;
   if (bundle) {
-    const rex =
-      process.env.WORKG_REX_BIN ||
-      "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
-    const binding = JSON.parse(
-      run(
-        client,
-        ["--profile", profile, "rex", "open", "--json"],
-        undefined,
-        process.env,
-      ),
+    const opened = JSON.parse(
+      run(client, ["--profile", profile, "rex", "open", "--json"], undefined, {
+        ...process.env,
+        WORKG_REX_REHEARSAL: "1",
+      }),
     );
+    assert(
+      opened.hostId === meta.hostId &&
+        opened.session &&
+        opened.block &&
+        opened.ref === "inbox",
+    );
+    binding = opened;
     write(
       "rehearsal.lua",
       "local install = dofile(" +
@@ -227,51 +283,67 @@ async function rehearse() {
         ")\n",
     );
     reader = createInterface({ input: process.stdin, output: process.stdout });
+    lines = reader[Symbol.asyncIterator]();
+    const interrupt = () => reader.close();
+    reader.on("SIGINT", interrupt);
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"])
+      process.once(sig, interrupt);
     console.log(
-      "Join temporary Rex session " +
+      "Join the temporary Workgraph rehearsal on Mac and iPhone (" +
         binding.session +
-        " on the Mac and iPhone. Use the Inbox only. The regular palette remains bound to your permanent profile.",
+        "). Keep this terminal open. Your usual palette stays on your permanent host.",
     );
-    await reader.question(
-      "Press Return to open the native picker. Select Sample decision, implementer, check, Answer decision. Use sample text and choose Send. ",
+    console.log(
+      "Inspect Sample decision → implementer → check → Answer decision. Try cancel first, then Send. Alternatively press a on " +
+        id +
+        " in the temporary Inbox.",
     );
-    const output = run(
-      rex,
-      [
-        "--autostart=false",
-        ...(process.env.WORKG_REX_SERVER
-          ? ["-S", process.env.WORKG_REX_SERVER]
-          : []),
-        "--timeout",
-        "115s",
-        "do",
-        "-s",
-        binding.session,
-        path.join(root, "rehearsal.lua"),
-        "--action",
-        "workgraph_inspect",
-        "--json",
-      ],
-      undefined,
-      process.env,
-    );
-    const extract = (data) =>
-      data && typeof data === "object"
-        ? data.commandId
-          ? data
-          : Object.values(data).map(extract).find(Boolean)
-        : undefined;
-    const reply = JSON.parse(output);
-    receipt = extract(reply);
-    if (!receipt) {
-      console.error(
-        "Rehearsal incomplete. Prompt result was " +
-          (reply.skipped || "unconfirmed") +
-          ". Check client support and rerun.",
+    while (!receipt) {
+      const answer = await ask(
+        "Return opens the picker or verifies a terminal answer. Type q to end this rehearsal.",
       );
-      process.exitCode = 1;
-      return;
+      if (answer === "q") {
+        console.log("Rehearsal stopped before verification.");
+        process.exitCode = 1;
+        return;
+      }
+      receipt = answered(id);
+      if (receipt) {
+        console.log(
+          "Found a recorded answer. Native prompt completion still requires a device check.",
+        );
+        break;
+      }
+      let result;
+      try {
+        const output = onRex([
+          "--timeout",
+          "115s",
+          "do",
+          "-s",
+          binding.session,
+          path.join(root, "rehearsal.lua"),
+          "--action",
+          "workgraph_inspect",
+          "--json",
+        ]);
+        result = JSON.parse(output);
+      } catch {
+        if (reader.closed) return;
+        console.log(
+          "Rex did not return a result. Checking the decision before retrying.",
+        );
+      }
+      receipt = answered(id);
+      if (!receipt) {
+        console.log(
+          "No answer recorded (" +
+            (result?.skipped || "no response") +
+            "). The same Inbox is still running. Reconnect and retry or answer in the Inbox.",
+        );
+      }
     }
+    closeAllStores();
   } else receipt = work(["submit"], req);
   assert.equal(receipt.state, "applied");
   assert.equal(receipt.results[0].issueId, id);
@@ -289,14 +361,16 @@ async function rehearse() {
     "Passed exact PR resolution, review, tools, decision, receipt recovery, history and coordinator pause after restart.",
   );
   if (reader)
-    await reader.question(
-      "Check the refreshed inbox on both devices. Close only the temporary rehearsal session, then press Return. ",
+    await ask(
+      "Check the refreshed Inbox on both devices. Press Return to close the temporary Inbox and stop its server.",
     );
 }
 try {
   await rehearse();
 } finally {
   reader?.close();
+  closeInbox();
+  closeAllStores();
   await stop();
   tmp.cleanup();
 }
