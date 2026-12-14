@@ -482,6 +482,7 @@ components:
       required: [kind, projectId, url, headSha]
       properties:
         kind: { enum: [review, review-again] }
+        instructions: { type: string, minLength: 1, maxLength: 4000, pattern: '\S' }
         projectId: { $ref: '#/components/schemas/Id' }
         url: { $ref: '#/components/schemas/PullUrl' }
         headSha: { $ref: '#/components/schemas/Sha' }
@@ -491,6 +492,8 @@ components:
           kind: { const: review-again }
       then:
         required: [target]
+      else:
+        not: { required: [instructions] }
     Answer:
       type: object
       additionalProperties: false

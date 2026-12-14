@@ -80,7 +80,7 @@ function rexMonitor(label: string, client: string, profile: string) {
   console.log(
     "Join " +
       label +
-      " in Rex. Press Return on the PR for findings and again for attempts.",
+      " in Rex. Type a suggestion below the findings and press Return to send it to Pi. Tab opens run history.",
   );
   return () => {
     try {
@@ -253,7 +253,10 @@ export async function reviewPr(args: string[]) {
       }
     };
     const meta = work("doctor");
-    if (meta.commands?.join(",") !== "review")
+    if (
+      !meta.capabilities?.includes("review-session") ||
+      meta.commands?.join(",") !== "review,review-again"
+    )
       throw Error("Expected a review-only host");
     if (option === "--rex")
       closeMonitor = rexMonitor(

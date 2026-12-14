@@ -115,9 +115,14 @@ export function api(app: Express, v: View, c: Commands) {
         "changes",
         "history",
         "review-targets",
+        ...(v.reviewOnly ? ["review-session"] : []),
         v.active ? "commands" : "observer",
       ],
-      commands: v.reviewOnly ? ["review"] : v.active ? allCommands : [],
+      commands: v.reviewOnly
+        ? ["review", "review-again"]
+        : v.active
+          ? allCommands
+          : [],
     }),
   );
   r.get("/work", (req, res) =>

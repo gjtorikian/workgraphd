@@ -392,6 +392,7 @@ esac
       path.join(tmp.root, "pi"),
       `#!/bin/sh
 echo "$*" >> "${tmp.root}/pi.log"
+cat > "${tmp.root}/pi-input"
 echo '{"type":"tool_execution_start","toolName":"read","toolCallId":"x","args":{"path":"example.ts"}}'
 echo '{"type":"tool_execution_end","toolName":"read","toolCallId":"x","result":{"content":[{"type":"text","text":"OK"}]}}'
 echo '{"type":"message_end","message":{"role":"assistant","model":"fake","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"One finding"}]}}'
@@ -408,7 +409,9 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
         : {},
     );
     if (isolated) {
-      expect((await get("/meta")).commands).toEqual(["review"]);
+      const meta = await get("/meta");
+      expect(meta.commands).toEqual(["review", "review-again"]);
+      expect(meta.capabilities).toContain("review-session");
       const snap = await get("/work");
       const pending = snap.issues.find((i: any) => i.target.issueId === id);
       expect(pending.actions).toEqual([]);
@@ -457,7 +460,7 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
     check("Detail", d);
     expect(d.review).toBe("One finding");
     if (isolated) {
-      expect(d.issue.actions).toEqual(["review"]);
+      expect(d.issue.actions).toEqual(["review", "review-again"]);
       for (const action of [
         {
           kind: "merge",
@@ -497,6 +500,46 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
     expect(args).toContain(
       "--no-extensions --no-mcp --tools read,grep,find,ls",
     );
+    if (isolated) {
+      const feedback = {
+        ...action,
+        kind: "review-again",
+        target: d.issue.target,
+        instructions: "Check optional callers",
+      };
+      const request = { hostId, commandId: randomUUID(), action: feedback };
+      expect(
+        (
+          await post({
+            ...request,
+            action: { ...feedback, headSha: "f".repeat(40) },
+          })
+        ).status,
+      ).toBe(403);
+      const sent = await post(request);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+      expect((await post(request)).body).toEqual(sent.body);
+      for (let n = 0; n < 60; n++) {
+        await wait(50);
+        d = await get(pathToCard);
+        if (
+          d.executions.length === 2 &&
+          d.issue.attention?.kind === "review-ready"
+        )
+          break;
+      }
+      expect(d.executions).toHaveLength(2);
+      expect((await post({ ...request, commandId: randomUUID() })).status).toBe(
+        409,
+      );
+      const stdin = fs.readFileSync(path.join(tmp.root, "pi-input"), "utf8");
+      expect(stdin).toContain("Check optional callers");
+      expect(stdin).toContain("One finding");
+      expect(stdin).toContain("+ example");
+      const argv = fs.readFileSync(path.join(tmp.root, "pi.log"), "utf8");
+      expect(argv).not.toContain("Check optional callers");
+      expect(argv.match(/--no-session/g)).toHaveLength(2);
+    }
     expect(fs.readFileSync(path.join(tmp.root, "gh.log"), "utf8")).not.toMatch(
       /merge|review/,
     );

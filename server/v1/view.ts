@@ -275,7 +275,7 @@ export class View {
           summary: clean(
             (outdated ? "Review outdated. " : "") +
               (this.reviewOnly && kind === "review-ready"
-                ? "Open this PR to read the findings. No GitHub changes."
+                ? "Type a suggestion to ask Pi about these findings."
                 : decision?.question || nextStep(i, time)),
             20000,
           ),
@@ -334,7 +334,9 @@ export class View {
           ? actions(i, plan).filter(
               (action) =>
                 !this.reviewOnly ||
-                (action === "review" && ref?.url === this.reviewOnly.url),
+                ((action === "review" || action === "review-again") &&
+                  !outdated &&
+                  ref?.url === this.reviewOnly.url),
             )
           : [],
       attention,

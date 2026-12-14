@@ -21,6 +21,7 @@ import {
 } from "../github.ts";
 import type { RunManager } from "../runs.ts";
 import type { Reviewer } from "../reviewer.ts";
+import { latestReviewNote } from "../reviewNotes.ts";
 import type { PrReviewStep } from "../../shared/steps.ts";
 import { View, planAt } from "./view.ts";
 import { clean, hash, type Receipt, type Target } from "./journal.ts";
@@ -94,7 +95,10 @@ export class Commands {
     const pin = this.view.reviewOnly;
     if (
       pin &&
-      (a.kind !== "review" || a.url !== pin.url || a.headSha !== pin.headSha)
+      ((a.kind !== "review" &&
+        !(a.kind === "review-again" && a.instructions?.trim())) ||
+        a.url !== pin.url ||
+        a.headSha !== pin.headSha)
     )
       throw new HttpError(
         403,
@@ -324,6 +328,14 @@ export class Commands {
       )
         conflict("This PR already belongs to ordinary work");
       if (
+        a.instructions &&
+        (reviewInFlight(issue) ||
+          issue.metadata.workgraphd_review_head !== a.headSha)
+      )
+        conflict(
+          "Review changed. Check the current findings before sending feedback.",
+        );
+      if (
         reviewInFlight(issue) ||
         (k === "review" &&
           reviewState(issue) &&
@@ -336,11 +348,15 @@ export class Commands {
       atomic(cwd, () => {
         const latest = a.target ? guard() : v.raw(p, target);
         if (!v.card(p, latest).actions.includes(k)) conflict();
+        const previous = a.instructions ? latestReviewNote(cwd, target) : null;
         reviewer.request({
           project: entry,
           issueId: target,
           prUrl: a.url!,
           headSha: a.headSha,
+          feedback: a.instructions,
+          previousFindings:
+            previous?.kind === "result" ? previous.findings : undefined,
           step: step(),
         });
       });

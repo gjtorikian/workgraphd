@@ -31,7 +31,9 @@ workgraphd review-pr "$pr" --rex
 
 `--rex` starts a real Pi review with your provider credentials and may incur model charges. It fetches the base commit into a temporary directory and supplies the PR changes as a patch. The launcher invokes `workg review` against a temporary host restricted to that URL and head. Coordinators, automatic reviews and GitHub writes are disabled there. Pi has read-only tools. Findings print in the launching terminal. Nothing is posted to the PR.
 
-Join the **Review OWNER/REPO PR #123 …** session in Rex. Open the PR with Return and scroll to read the findings. Press Return again to inspect the reviewer, then again for tool events. Leave the launcher open until you finish. Press Return there at the final prompt to close its monitor and remove the temporary checkout and history. Omit `--rex` to print the review and exit without opening a monitor.
+Join the **Review OWNER/REPO PR #123 …** session in Rex. Scroll the findings with the arrow keys. Type a suggestion directly in the field and press **Enter** to ask Pi to reconsider the review. Each message starts another read-only Pi run with the patch and previous findings and may incur model charges. It cannot edit code or post to GitHub. If the PR head changes, start a new review. Use **Tab** for reviewer runs and **Enter** for tool events.
+
+Leave the launcher open while you work. It prints the first review. Revised findings appear in Rex. After you finish, press Return at the launcher's final prompt to close the monitor and remove the temporary checkout and history. Omit `--rex` to print a single review and exit without opening a monitor.
 
 ## macOS service
 
