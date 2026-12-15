@@ -83,6 +83,7 @@ export class PullRequestCache {
 export function createPullRequestTracker(deps: {
   cache: PullRequestCache;
   issuesFor: (projectId: string) => readonly Issue[];
+  linksFor?: (projectId: string) => readonly string[];
   fetch: (cwd: string, url: string) => Promise<PullRequestStatus>;
   onChanged: (projectId: string) => void;
 }) {
@@ -94,6 +95,8 @@ export function createPullRequestTracker(deps: {
       const ref = issuePullRequest(issue);
       if (ref) urls.set(ref.url.toLowerCase(), ref.url);
     }
+    for (const link of deps.linksFor?.(entry.id) ?? [])
+      urls.set(link.toLowerCase(), link);
     const observations: PullRequestStatus[] = [];
     let unusable: unknown = null;
     for (const [key, url] of urls) {

@@ -5,6 +5,7 @@ import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
 import { planTasks, TASKS, type PlanRequest } from "./taskPlan.ts";
 import { discover } from "./discover.ts";
+import { quality } from "./quality.ts";
 import { allCommands, View } from "./view.ts";
 import { validator, type Commands } from "./commands.ts";
 import { clean, type Change } from "./journal.ts";
@@ -109,6 +110,15 @@ export function api(app: Express, v: View, c: Commands) {
   app.use("/api/v1", r);
   const { hostId, instanceId } = v;
   let slackLastSeen: string | undefined;
+  let slackReactions:
+    | {
+        seenAt: string;
+        mode: string;
+        review: string | null;
+        work: string | null;
+        last?: { at: string; action: string; outcome: string };
+      }
+    | undefined;
   r.get("/meta", (_, res) =>
     res.json({
       hostId,
@@ -116,12 +126,16 @@ export function api(app: Express, v: View, c: Commands) {
       apiMajor: 1,
       serverVersion: "0.1.0",
       slackLastSeen,
+      slackReactions,
       capabilities: [
         "changes",
         ...(v.tasks ? ["host-tasks", "manual-delivery"] : []),
         "history",
         "review-targets",
         "slack-last-seen",
+        ...(v.briefs
+          ? ["brief", "stats", "linked-pr-status", "slack-reactions"]
+          : []),
         ...(v.active && !v.reviewSession ? ["discover"] : []),
         ...(v.reviewSession ? ["review-session"] : []),
         v.active ? "commands" : "observer",
@@ -142,6 +156,47 @@ export function api(app: Express, v: View, c: Commands) {
     if (req.get("X-Workgraph-Client") === "slack")
       slackLastSeen = new Date().toISOString();
     res.json(snapshot);
+  });
+  const validSlack = validator("ReactionStatus");
+  r.post("/slack/status", (req, res) => {
+    if (!v.briefs || req.get("X-Workgraph-Client") !== "slack")
+      throw new HttpError(403, "Requires the active Slack adapter.");
+    const body = req.body;
+    if (!validSlack(req.body) || body.hostId !== hostId)
+      throw new HttpError(400, "Invalid reaction status or wrong host.");
+    // Keep only the last live heartbeat in memory. Never accept Slack message
+    // content, channel names, tokens, workspace or user IDs.
+    const { mode, review, work, last } = body;
+    slackLastSeen = new Date().toISOString();
+    slackReactions = { seenAt: slackLastSeen, mode, review, work, last };
+    res.json({ hostId });
+  });
+  r.get("/brief", (req, res) => {
+    if (!v.briefs)
+      throw new HttpError(403, "Briefs require the active work host.");
+    res.json(v.briefs.read(integer(req.query.hours, 1, 720, 0)));
+  });
+  const validRead = validator("BriefRead");
+  r.post("/brief/read", (req, res) => {
+    if (!v.briefs)
+      throw new HttpError(403, "Briefs require the active work host.");
+    const body = req.body;
+    if (!validRead(req.body) || body.hostId !== hostId)
+      throw new HttpError(400, "Invalid brief cursor or wrong host.");
+    res.json(v.briefs.mark(body.cursor));
+  });
+  r.get("/stats", (_req, res) => {
+    if (!v.briefs)
+      throw new HttpError(403, "Statistics require the active work host.");
+    res.json(quality(v));
+  });
+  r.post("/pull-requests/refresh", async (req, res) => {
+    if (!v.refreshPulls)
+      throw new HttpError(403, "PR tracking requires the active work host.");
+    if (req.body?.hostId !== hostId || Object.keys(req.body).length !== 1)
+      throw new HttpError(400, "Provide the work host ID.");
+    await v.refreshPulls();
+    res.json(v.snapshot(true));
   });
   r.get("/discover", async (req, res) => {
     if (!v.active || v.reviewSession)

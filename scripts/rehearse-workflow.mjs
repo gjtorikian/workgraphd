@@ -134,13 +134,21 @@ if(env.PWUI_TRIAGE_JOB){
     `
 import {installFakeExecutor} from ${JSON.stringify(path.join(core, "test/helpers/fake-executor.ts"))};
 import {workflowWorkspace} from ${JSON.stringify(path.join(core, "src/adapters/workspace.ts"))};
+import {publicChildUsage} from ${JSON.stringify(path.join(core, "src/adapters/observation.ts"))};
 import fs from "node:fs";
 export default function fixture(pi){
  const workspace={path:"",baseRevision:""};
+ const attempts=new Map();
+ pi.events.on("workgraph:v1:run:accepted",a=>attempts.set(a.inReplyTo,a.executionId));
  installFakeExecutor(pi.events,{
    executorId:"fixture",priority:100,roles:["implementer","planner","reviewer","finalizer","revision"],
    onRequest(r){
      fs.appendFileSync(process.env.HOME+"/roles",r.role+"\\n");
+     // Deliver a metered child completion twice over the real Pi event path.
+     const usage=publicChildUsage({model:r.role,usage:{input:10,output:2,cost:0.125}});
+     const observed={workflowRunId:r.workflowRunId,issueId:r.issue.id,executionId:attempts.get(r.messageId),role:r.role,usage};
+     pi.events.emit("workgraph:observer:child",observed);
+     pi.events.emit("workgraph:observer:child",observed);
      if(r.role!=="implementer")return;
      const made=workflowWorkspace(process.cwd(),r.workspace.sourceWorkflowRunId??r.workflowRunId,r.issue.id,true);
      Object.assign(workspace,made);
@@ -198,6 +206,20 @@ export default function fixture(pi){
       return item.issue.attention?.kind === "verified" && item;
     });
     assert.equal(!!verified.plan, !shortcut);
+    const brief = work("brief", "--peek");
+    const agents = shortcut ? 2 : 3;
+    assert.equal(brief.cost.usd, agents * 0.125, JSON.stringify(brief.cost));
+    assert.equal(brief.cost.priced, agents);
+    assert.equal(brief.cost.tokens, agents * 12);
+    assert(
+      brief.needs.some(
+        (c) => c.projectId + "/" + c.issueId === ref && c.kind === "verified",
+      ),
+    );
+    assert.equal(
+      work("rex", "report", "brief").cursor.through,
+      brief.cursor.through,
+    );
     assert.deepEqual(
       fs.readFileSync(path.join(root, "roles"), "utf8").trim().split("\n"),
       shortcut
@@ -220,11 +242,33 @@ export default function fixture(pi){
     assert.equal(preview.action.baseBranch, "main");
     work("close", ref);
     assert.equal(work("inbox").issues.length, 0);
+    const closed = work("brief", "--mark-read");
+    assert(
+      closed.updates.some(
+        (c) =>
+          c.projectId + "/" + c.issueId === ref &&
+          c.changes.some((e) => e.kind === "completed"),
+      ),
+    );
+    assert.deepEqual(work("brief").updates, []);
+    assert.equal(work("brief").cost.usd, null);
   }
+  const stats = work("stats");
+  assert.equal(stats.totals.reviewed, 2, JSON.stringify(stats));
+  assert.equal(stats.totals.firstPass, 2);
+  assert.equal(stats.shortcuts.evaluated, 1);
+  assert.equal(stats.totals.planned, 1);
+  assert.equal(stats.cost.usd, 0.625);
+  assert.equal(stats.cost.priced, 5);
+  assert.equal(stats.cost.tokens, 60);
+  assert.equal(stats.pairs[0].reviewed, 2);
+  assert.equal(stats.pairs[0].implementer, "worker");
+  assert.equal(stats.pairs[0].reviewer, "reviewer");
+  assert.deepEqual(work("prs").issues, []);
   assert(!fs.existsSync(path.join(oneOff, ".workgraph")));
   assert(!fs.existsSync(path.join(root, "unexpected-github")));
   console.log(
-    "Passed full planning, shortcut, explicit check, independent review, private diff, PR preview and local archive.",
+    "Passed full planning, shortcut, explicit check, independent review, private diff, PR preview, brief, metered usage, quality metrics and local archive.",
   );
 } finally {
   if (host && host.exitCode === null && host.signalCode === null) {

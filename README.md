@@ -89,6 +89,12 @@ The agent writes service.log and service.err under the state directory. Reconnec
 
 ### Daily operation on the active service
 
+The active host tracks only PRs linked to project issues and private tasks. It records GitHub head, check counts, review status, conflicts, discussion counts and merge state. `workg prs --refresh` requests the same bounded sweep. Only the host's existing approval and delivery commands can write to GitHub. Reads never start reviews or import a backlog.
+
+`GET /api/v1/brief` returns pending requests, observed changes and priced usage. Ordinary Inbox reads and Slack heartbeats leave the shared cursor untouched. Send the displayed cursor and host ID to `POST /api/v1/brief/read` to advance it monotonically. `GET /api/v1/stats` groups recorded implementation evidence by run and observed models. Missing prices stay unknown. The journal retains compact change labels, identifiers and usage counters separately from expiring tool previews.
+
+For silent Slack intake, set up the bot's [reaction listener](https://github.com/gjtorikian/gjt-bot-ian#board-reactions). Its authenticated heartbeat reports only configured reactions, mode and the most recent disposition. Restarting the host clears this status until the next heartbeat.
+
 See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) or run `workg guide`. Register trusted Git roots with `workg projects add .` while the host is running. Eligible local work may launch immediately. `workg projects remove NAME` requires confirmation and an idle project. It keeps the checkout and store. Both operations use authenticated v1 commands and receipts. The offline admin commands below are still available during maintenance.
 
 `workg discover` uses the host's GitHub CLI account for a one-time search. It filters up to 100 recent results in each category to registered GitHub origins and reports limits and partial failures. Discovery never imports work. `workg status` includes last contact from a Slack adapter that identifies itself with `X-Workgraph-Client: slack` on an authenticated Inbox read. This timestamp resets at restart.

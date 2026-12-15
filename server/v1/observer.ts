@@ -25,6 +25,38 @@ function text(v: unknown) {
 function preview(v: any) {
   return clean(text(v?.command || v?.path || v?.query || ""), 400);
 }
+export function recordMessageUsage(
+  journal: Journal,
+  key: RecordID,
+  message: any,
+) {
+  if (message?.role !== "assistant" || !message.usage) return;
+  const usage = message.usage;
+  const tokens = [
+    usage.input,
+    usage.output,
+    usage.cacheRead,
+    usage.cacheWrite,
+  ].reduce(
+    (n: number, value: unknown) =>
+      n +
+      (typeof value === "number" && Number.isSafeInteger(value) && value > 0
+        ? value
+        : 0),
+    0,
+  );
+  journal.usage(
+    key,
+    { model: message.model, tokens, usd: usage.cost?.total },
+    hash(
+      "turn",
+      message.timestamp,
+      message.responseId,
+      message.usage,
+      message.content,
+    ),
+  );
+}
 export function eventsOf(v: any): TraceEvent[] {
   const msg = v?.message ?? v;
   const at = new Date(
@@ -95,6 +127,7 @@ export class Observer {
       leaseEpoch: Number(x.leaseEpoch) || undefined,
     };
     this.journal.observe(() => {
+      if (x.usage) this.journal.usage(key, x.usage);
       if (x.message)
         eventsOf(x.message).forEach((e, index) =>
           this.journal.append(
@@ -160,7 +193,9 @@ export class Observer {
         const line = bytes.toString("utf8", offset, end);
         let events: TraceEvent[] = [];
         try {
-          events = eventsOf(JSON.parse(line));
+          const entry = JSON.parse(line);
+          recordMessageUsage(this.journal, key, entry?.message);
+          events = eventsOf(entry);
         } catch {
           events = [
             { at: now(), kind: "gap", summary: "Invalid transcript entry" },

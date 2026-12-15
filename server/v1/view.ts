@@ -5,7 +5,9 @@ import {
   type DeliverySource,
 } from "./delivery.ts";
 import { TASKS } from "./taskPlan.ts";
+import { linkedPull, pullSummary } from "./pulls.ts";
 import type { Tasks } from "./tasks.ts";
+import type { Briefs } from "./brief.ts";
 import { repository } from "./projects.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -155,6 +157,8 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
 }
 export class View {
   tasks?: Tasks;
+  briefs?: Briefs;
+  refreshPulls?: () => Promise<void>;
   repos = new Map<string, string>();
   registrations = new Map<string, string>();
   artifacts = new Map<
@@ -236,16 +240,15 @@ export class View {
         : undefined;
     const ref = issuePullRequest(i);
     const pullRequest = ref
-      ? {
-          url: ref.url,
-          state: i.pullRequest?.state ?? "UNKNOWN",
-          headSha:
-            typeof m.workgraphd_delivery_commit === "string"
-              ? m.workgraphd_delivery_commit
-              : typeof m.workgraphd_review_head === "string"
-                ? m.workgraphd_review_head
-                : undefined,
-        }
+      ? linkedPull(
+          ref.url,
+          typeof m.workgraphd_delivery_commit === "string"
+            ? m.workgraphd_delivery_commit
+            : typeof m.workgraphd_review_head === "string"
+              ? m.workgraphd_review_head
+              : undefined,
+          i.pullRequest,
+        )
       : undefined;
     const version = hash(
       p,
@@ -263,7 +266,14 @@ export class View {
       haltUnconfirmed(i),
       plan?.id,
       decision,
-      pullRequest,
+      // Preserve existing target versions across upgrades. New commits
+      // invalidate a pending action, refreshing check timestamps does not.
+      pullRequest && {
+        url: pullRequest.url,
+        state: pullRequest.state,
+        headSha: pullRequest.headSha,
+        githubHead: pullRequest.githubHead,
+      },
       m.pwui_review_at,
       m.pwui_review_state,
       m.workgraphd_outdated,
@@ -302,7 +312,9 @@ export class View {
     );
     const outdated =
       !!m.workgraphd_review_head &&
-      m.workgraphd_outdated === m.workgraphd_review_head;
+      (m.workgraphd_outdated === m.workgraphd_review_head ||
+        pullRequest?.changed);
+    const github = pullSummary(pullRequest);
     const attention = kind
       ? {
           kind,
@@ -313,10 +325,17 @@ export class View {
               : ready
                 ? "Local result ready. " +
                   String(m.workgraph_last_verdict || "Inspect before delivery.")
-                : (outdated ? "Review outdated. " : "") +
-                  (this.reviewSession && kind === "review-ready"
-                    ? "Type a suggestion to ask Pi about these findings."
-                    : decision?.question || nextStep(i, time)),
+                : github &&
+                    !this.reviewSession &&
+                    (kind === "review-ready" || kind === "delivered")
+                  ? github +
+                    (outdated && pullRequest?.state === "OPEN"
+                      ? " · Review again."
+                      : "")
+                  : (outdated ? "Review outdated. " : "") +
+                    (this.reviewSession && kind === "review-ready"
+                      ? "Type a suggestion to ask Pi about these findings."
+                      : decision?.question || nextStep(i, time)),
             20000,
           ),
           decisionId: kind === "decision" ? decision?.id : undefined,
@@ -379,6 +398,7 @@ export class View {
         this.active && !stale
           ? actions(i, plan).filter(
               (action) =>
+                (action !== "merge" || !outdated) &&
                 (action !== "deliver" || (verified && this.repos.has(p))) &&
                 (!this.reviewSession ||
                   ((action === "review" ||

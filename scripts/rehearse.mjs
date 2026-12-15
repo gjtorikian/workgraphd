@@ -145,7 +145,8 @@ async function exerciseBot(checkout, issueId, url) {
   assert.equal(endpoint, "http://127.0.0.1:" + env.WORKGRAPHD_PORT + "/api/v1");
   const localFetch = (target, init) => {
     assert(target.startsWith(endpoint + "/"));
-    if (init.method === "POST") imports.push(JSON.parse(init.body).commandId);
+    if (target === endpoint + "/commands" && init.method === "POST")
+      imports.push(JSON.parse(init.body).commandId);
     return fetch(target, { ...init, redirect: "error" });
   };
   const config = {
@@ -153,7 +154,8 @@ async function exerciseBot(checkout, issueId, url) {
     url: endpoint,
     stateFile: path.join(root, "seen.json"),
     user: "UDEMO",
-    review: "memo",
+    review: "eyes",
+    work: "hammer_and_wrench",
   };
   const client = {
     conversations: {
@@ -166,7 +168,22 @@ async function exerciseBot(checkout, issueId, url) {
         return { ok: true, ts: "2" };
       },
     },
-    reactions: { add: async () => ({ ok: true }) },
+    reactions: {
+      get: async ({ timestamp }) => ({
+        ok: true,
+        message:
+          timestamp === "1"
+            ? { ts: timestamp, text: url }
+            : {
+                ts: timestamp,
+                text: "Write a checklist",
+                user: timestamp === "2" ? config.user : "UOTHER",
+              },
+      }),
+      add: async () => {
+        throw Error("Unexpected Slack write");
+      },
+    },
   };
   const options = {
     config,
@@ -201,7 +218,7 @@ async function exerciseBot(checkout, issueId, url) {
   assert.equal(await receive(), "imported");
   assert.equal(imports.length, 1);
   const first = work(["command", imports[0]]);
-  assert.equal(first.results[0].outcome, "review-only");
+  assert.equal(first.results.at(-1).outcome, "review-queued");
   return {
     async ready(ref) {
       assert.equal(ref, "demo/" + first.results[0].issueId);
@@ -212,14 +229,46 @@ async function exerciseBot(checkout, issueId, url) {
     },
     async restart() {
       assert.equal(await receive(), "imported");
-      assert.deepEqual(imports, [imports[0], imports[0]]);
+      assert.deepEqual(imports, [imports[0]]);
       assert.deepEqual(work(["command", imports[0]]), first);
       assert.equal(work(["inbox", "--all"]).issues.length, 2);
       assert.equal(await createBoardWatch(options).poll(), 0);
       checkSeen();
       assert.equal(messages.length, 1);
+      for (const [ts, mode] of [
+        ["2", "standalone"],
+        ["3", "inspect"],
+      ]) {
+        const event = {
+          user: config.user,
+          reaction: config.work,
+          event_ts: ts + ".1",
+          item: { type: "message", channel: "CDEMO", ts },
+        };
+        const before = imports.length;
+        const preview = createBoardReactions({ ...options, preview: true });
+        assert.equal(await preview.handle(event), "preview");
+        assert.equal(imports.length, before);
+        const adapter = createBoardReactions(options);
+        assert.equal(await adapter.handle(event), "imported");
+        assert.equal(await adapter.handle(event), "imported");
+        assert.equal(imports.length, before + 1);
+        const receipt = work(["command", imports.at(-1)]);
+        const id = receipt.results[0].issueId;
+        const getTask = () =>
+          work(["inbox", "--all"]).issues.find(
+            (issue) =>
+              issue.target.projectId === "tasks" && issue.target.issueId === id,
+          )?.task;
+        for (let i = 0; i < 50 && getTask()?.state !== "delivered"; i++)
+          await delay(100);
+        assert.equal(getTask()?.mode, mode);
+        assert.equal(getTask()?.state, "delivered");
+        assert.deepEqual(getTask()?.paths, []);
+      }
+      assert.equal(messages.length, 1);
       console.log(
-        "Passed bot handover, one new alert and duplicate delivery across restart.",
+        "Passed bot handover, duplicate delivery across restart and silent scratch intake for both authors.",
       );
     },
   };

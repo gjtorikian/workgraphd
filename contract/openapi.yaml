@@ -19,6 +19,95 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Meta' }
         default: { $ref: '#/components/responses/Error' }
+  /slack/status:
+    post:
+      operationId: reactionStatus
+      summary: Report a connected reaction listener without forwarding message content
+      parameters:
+        - in: header
+          name: X-Workgraph-Client
+          required: true
+          schema: { const: slack }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReactionStatus' }
+      responses:
+        '200':
+          description: Last contact refreshed
+          content:
+            application/json:
+              schema: { type: object, required: [hostId] }
+        default: { $ref: '#/components/responses/Error' }
+  /brief:
+    get:
+      operationId: readBrief
+      summary: Read observed changes and unresolved requests without advancing the shared cursor
+      parameters:
+        - in: query
+          name: hours
+          schema: { type: integer, minimum: 1, maximum: 720 }
+      responses:
+        '200':
+          description: Host catch-up report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Brief' }
+        default: { $ref: '#/components/responses/Error' }
+  /brief/read:
+    post:
+      operationId: markBriefRead
+      summary: Advance the shared cursor through just the changes displayed on this device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BriefRead' }
+      responses:
+        '200':
+          description: Cursor advanced or already newer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hostId, marked]
+                properties:
+                  hostId: { $ref: '#/components/schemas/Id' }
+                  marked: { const: true }
+        default: { $ref: '#/components/responses/Error' }
+  /stats:
+    get:
+      operationId: getStats
+      summary: Aggregate recorded implementation, review and usage evidence
+      responses:
+        '200':
+          description: Quality and coverage across available work history
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
+        default: { $ref: '#/components/responses/Error' }
+  /pull-requests/refresh:
+    post:
+      operationId: refreshPulls
+      summary: Check only already-linked PRs and return the current snapshot with cached observations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [hostId]
+              properties:
+                hostId: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Check timestamps reflect the last successful observation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Snapshot' }
+        default: { $ref: '#/components/responses/Error' }
   /task-plans:
     post:
       operationId: planTasks
@@ -322,8 +411,127 @@ components:
         apiMajor: { type: integer, const: 1 }
         serverVersion: { type: string }
         slackLastSeen: { $ref: '#/components/schemas/Time' }
+        slackReactions:
+          type: object
+          required: [mode, review, work, seenAt]
         capabilities: { type: array, items: { type: string }, uniqueItems: true }
         commands: { type: array, items: { type: string }, uniqueItems: true }
+    ReactionStatus:
+      type: object
+      additionalProperties: false
+      required: [hostId, mode, review, work]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        mode: { enum: [live, preview] }
+        review: { type: [string, 'null'], pattern: '^[a-z0-9_+-]{1,100}$' }
+        work: { type: [string, 'null'], pattern: '^[a-z0-9_+-]{1,100}$' }
+        last:
+          type: object
+          additionalProperties: false
+          required: [at, action, outcome]
+          properties:
+            at: { $ref: '#/components/schemas/Time' }
+            action: { enum: [review, work] }
+            outcome: { enum: [accepted, preview, refused] }
+    BriefCursor:
+      type: object
+      additionalProperties: false
+      required: [through, usageThrough]
+      properties:
+        through: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        usageThrough: { type: integer, minimum: 0, maximum: 9007199254740991 }
+    BriefRead:
+      type: object
+      additionalProperties: false
+      required: [hostId, cursor]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        cursor: { $ref: '#/components/schemas/BriefCursor' }
+    Cost:
+      type: object
+      required: [through, usd, tokens, priced, unpriced]
+      properties:
+        through: { type: integer, minimum: 0 }
+        usd: { type: [number, 'null'], minimum: 0 }
+        tokens: { type: [integer, 'null'], minimum: 0 }
+        priced: { type: integer, minimum: 0 }
+        unpriced: { type: integer, minimum: 0 }
+    BriefItem:
+      type: object
+      required: [projectId, issueId, project, title]
+      properties:
+        projectId: { $ref: '#/components/schemas/Id' }
+        issueId: { $ref: '#/components/schemas/Id' }
+        project: { type: string }
+        title: { type: string }
+        kind: { type: string }
+        summary: { type: string }
+        at: { $ref: '#/components/schemas/Time' }
+        changes:
+          type: array
+          items:
+            type: object
+            required: [kind, summary]
+            properties:
+              kind: { type: string }
+              summary: { type: string }
+    Brief:
+      type: object
+      required: [hostId, asOf, since, cursor, needs, updates, working, cost, notices, stale, unavailable]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        asOf: { $ref: '#/components/schemas/Time' }
+        since: { type: [string, 'null'], format: date-time }
+        cursor: { $ref: '#/components/schemas/BriefCursor' }
+        needs: { type: array, items: { $ref: '#/components/schemas/BriefItem' } }
+        updates: { type: array, items: { $ref: '#/components/schemas/BriefItem' } }
+        working: { type: integer, minimum: 0 }
+        notices: { type: integer, minimum: 0 }
+        stale: { type: integer, minimum: 0 }
+        unavailable: { type: integer, minimum: 0 }
+        cost: { $ref: '#/components/schemas/Cost' }
+    Stats:
+      type: object
+      required: [hostId, asOf, totals, shortcuts, reviews, cost, merges, pairs, unavailable, stale]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        asOf: { $ref: '#/components/schemas/Time' }
+        totals:
+          type: object
+          required: [workflows, reviewed, firstPass, revisions, planned, verificationFailures, asked, intervened, followUps, clean, neededFixes]
+          additionalProperties: { type: integer, minimum: 0 }
+        shortcuts:
+          type: object
+          required: [evaluated, flagged, pending, examples]
+          properties:
+            evaluated: { type: integer, minimum: 0 }
+            flagged: { type: integer, minimum: 0 }
+            pending: { type: integer, minimum: 0 }
+            examples: { type: array, items: { type: object, required: [projectId, issueId, reasons] } }
+        reviews: { type: object, required: [completed, failed], additionalProperties: { type: integer, minimum: 0 } }
+        cost: { $ref: '#/components/schemas/Cost' }
+        merges:
+          type: object
+          required: [changes, priced, partial, usd, meanUsd]
+          properties:
+            changes: { type: integer, minimum: 0 }
+            priced: { type: integer, minimum: 0 }
+            partial: { type: integer, minimum: 0 }
+            usd: { type: [number, 'null'], minimum: 0 }
+            meanUsd: { type: [number, 'null'], minimum: 0 }
+        pairs:
+          type: array
+          items:
+            type: object
+            required: [implementer, reviewer, reviewed, firstPass, revisions]
+            properties:
+              implementer: { type: string }
+              reviewer: { type: string }
+              reviewed: { type: integer, minimum: 1 }
+              firstPass: { type: integer, minimum: 0 }
+              revisions: { type: integer, minimum: 0 }
+        unavailable: { type: integer, minimum: 0 }
+        stale: { type: integer, minimum: 0 }
     Discovery:
       type: object
       required: [hostId, items, warnings]
@@ -404,6 +612,18 @@ components:
             url: { $ref: '#/components/schemas/PullUrl' }
             state: { type: string, enum: [OPEN, CLOSED, MERGED, UNKNOWN] }
             headSha: { $ref: '#/components/schemas/Sha' }
+            githubHead: { $ref: '#/components/schemas/Sha' }
+            changed: { type: boolean }
+            checkedAt: { $ref: '#/components/schemas/Time' }
+            mergedAt: { type: [string, 'null'], format: date-time }
+            checks: { enum: [passing, failing, pending, unknown, none] }
+            checksFailed: { type: integer, minimum: 0 }
+            checksTotal: { type: integer, minimum: 0 }
+            reviewDecision: { enum: [APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED] }
+            mergeState: { type: string }
+            draft: { type: boolean }
+            comments: { type: integer, minimum: 0 }
+            reviews: { type: integer, minimum: 0 }
         current: { $ref: '#/components/schemas/Execution' }
         task:
           type: object

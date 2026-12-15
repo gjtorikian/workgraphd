@@ -7,6 +7,7 @@
 // MUST stay first: everything below may read process.env at import time.
 import { profile, release, validate, insideSandbox } from "./admin.ts";
 import { Tasks } from "./v1/tasks.ts";
+import { Briefs } from "./v1/brief.ts";
 import { TASKS } from "./v1/taskPlan.ts";
 import { Journal } from "./v1/journal.ts";
 import { Observer } from "./v1/observer.ts";
@@ -115,7 +116,10 @@ for (const id of metadataOnly) {
 }
 const journal = new Journal(
   path.join(process.env.WORKGRAPHD_STATE_DIR!, "state.db"),
-  transportV1.change,
+  (change) => {
+    transportV1.change(change);
+    if (change.topic === "work" && !draining) view.briefs?.schedule();
+  },
   metadataOnly,
 );
 const observer = new Observer(journal);
@@ -145,6 +149,7 @@ const store = new ProjectStore(
     broadcastEvent({ type: "project-refreshed", projectId });
     // Forward reference is safe: nothing is read before store.start().
     if (!automating || draining) return;
+    view.briefs?.schedule();
     autoRun.evaluate(projectId);
     autoReview.evaluate(projectId);
     mergeCheck.evaluate(projectId);
@@ -264,16 +269,34 @@ const autoReview = createAutoReview({
     if (automating && !draining) reviewer.request(job);
   },
 });
-// What this server asks GitHub about on its own: whether the pull requests
-// its cards already link to have merged, and then, one time for each, which
-// commits they hold (the outcome records below). It never looks for work.
+// The host's private tasks share the same bounded, linked-only poller.
+// This virtual entry has no checkout, coordinator or subscription.
 const pullRequestPoller = createPullRequestPoller({
-  registry,
+  registry: {
+    list: () => [
+      ...registry.list(),
+      ...(view.tasks
+        ? [
+            {
+              id: TASKS,
+              name: "Tasks",
+              path: process.env.WORKGRAPHD_STATE_DIR!,
+            },
+          ]
+        : []),
+    ],
+  },
   check: createPullRequestTracker({
     cache: pullRequests,
     issuesFor: (id) => store.issuesCached(id),
+    linksFor: (id) => (id === TASKS ? (view.tasks?.linkedPulls() ?? []) : []),
     fetch: fetchGithubPullRequest,
-    onChanged: (id) => store.pullRequestsChanged(id),
+    onChanged: (id) => {
+      if (id === TASKS && view.tasks) {
+        if (view.tasks.linkedPulls().length)
+          journal.change({ topic: "work", projectId: TASKS });
+      } else store.pullRequestsChanged(id);
+    },
   }),
 });
 // A card that comes to need a person gets that question asked at once, so a
@@ -381,7 +404,9 @@ async function main(): Promise<void> {
     throw Error("Registry changed during startup");
   view.init();
   if (active && !reviewSession && !registry.get(TASKS))
-    view.tasks = new Tasks(journal, registry, triage);
+    view.tasks = new Tasks(journal, registry, triage, pullRequests);
+  if (active && !reviewSession)
+    view.refreshPulls = () => pullRequestPoller.pollOnce();
   identity.bind();
   if (active && !reviewSession) {
     // A review that was queued or running when the last server stopped is not
@@ -407,6 +432,10 @@ async function main(): Promise<void> {
     pullRequestPoller.start();
   }
   view.tasks?.start();
+  if (active && !reviewSession) {
+    view.briefs = new Briefs(view);
+    journal.observe(() => view.briefs!.capture());
+  }
   transportV1.ready();
   setInterval(() => journal.observe(() => journal.prune()), 600_000).unref();
   let last = Date.now();
@@ -452,6 +481,7 @@ async function shutdown() {
   runs.killAll();
   pullRequestPoller.killAll();
   reviewer.killAll();
+  view.briefs?.stop();
   store.stop();
   closeAllStores();
   journal.close();

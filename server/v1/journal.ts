@@ -100,6 +100,8 @@ export class Journal {
         "CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,digest TEXT,scope TEXT,body TEXT,status INTEGER,code TEXT,resolution TEXT);" +
         "CREATE TABLE IF NOT EXISTS traces(id TEXT PRIMARY KEY,p TEXT,i TEXT,body TEXT,seq INTEGER DEFAULT 0,first INTEGER DEFAULT 1,settled INTEGER DEFAULT 0);" +
         "CREATE INDEX IF NOT EXISTS issues ON traces(p,i);" +
+        "CREATE TABLE IF NOT EXISTS model_usage(seq INTEGER PRIMARY KEY AUTOINCREMENT,trace TEXT,source TEXT,p TEXT,i TEXT,run TEXT,role TEXT,model TEXT,tokens INTEGER,usd REAL,at TEXT,UNIQUE(trace,source));" +
+        "CREATE INDEX IF NOT EXISTS usage_target ON model_usage(p,i,run);" +
         "CREATE TABLE IF NOT EXISTS events(id TEXT,seq INTEGER,source TEXT,at TEXT,body TEXT,PRIMARY KEY(id,seq),UNIQUE(id,source));" +
         "CREATE INDEX IF NOT EXISTS age ON events(at);" +
         "CREATE TABLE IF NOT EXISTS expired_sources(id TEXT,source TEXT,PRIMARY KEY(id,source)) WITHOUT ROWID;" +
@@ -182,6 +184,62 @@ export class Journal {
       fn();
     } catch {
       this.degraded = true;
+    }
+  }
+  // Store only usage counters, independently of expiring transcript previews.
+  // A final child aggregate replaces per-turn transcript observations. A
+  // repeated child completion or replayed JSONL message contributes once.
+  usage(
+    key: RecordID,
+    value: { model?: unknown; tokens?: unknown; usd?: unknown },
+    source = "total",
+  ) {
+    const { projectId: p, issueId: i, runId, executionId } = key;
+    const trace = hash(p, i, runId, executionId);
+    const model =
+      typeof value.model === "string" ? clean(value.model, 200) : null;
+    const tokens =
+      typeof value.tokens === "number" &&
+      Number.isSafeInteger(value.tokens) &&
+      value.tokens > 0
+        ? value.tokens
+        : null;
+    const usd =
+      typeof value.usd === "number" &&
+      Number.isFinite(value.usd) &&
+      value.usd > 0
+        ? value.usd
+        : null;
+    if (!tokens && !usd) return;
+    const db = this.db;
+    if (
+      db
+        .prepare("SELECT 1 FROM model_usage WHERE trace=? AND source='total'")
+        .get(trace)
+    )
+      return;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (source === "total")
+        db.prepare("DELETE FROM model_usage WHERE trace=?").run(trace);
+      db.prepare(
+        "INSERT OR IGNORE INTO model_usage(trace,source,p,i,run,role,model,tokens,usd,at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      ).run(
+        trace,
+        source,
+        p,
+        i,
+        runId,
+        clean(key.role, 100),
+        model,
+        tokens,
+        usd,
+        now(),
+      );
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
     }
   }
   activity(projectId: string, e: RunActivityEntry) {

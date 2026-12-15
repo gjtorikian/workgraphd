@@ -54,6 +54,10 @@ export function digestIssues(issues: Issue[]): string {
     hash.update(
       JSON.stringify({
         ...issue,
+        pullRequest: issue.pullRequest && {
+          ...issue.pullRequest,
+          checkedAt: undefined,
+        },
         lease: issue.lease ? { ...issue.lease, live: undefined } : null,
       }),
     );
@@ -236,8 +240,8 @@ export class ProjectStore {
     if (!state) return;
     const issues = this.withPullRequests(state.issues);
     const digest = digestIssues(issues);
-    if (digest === state.digest) return;
     state.issues = issues;
+    if (digest === state.digest) return;
     state.digest = digest;
     this.onChanged(projectId);
   }

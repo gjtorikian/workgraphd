@@ -72,6 +72,15 @@ export interface PullRequestStatus {
   state: "OPEN" | "CLOSED" | "MERGED";
   mergedAt: string | null;
   checkedAt: string;
+  githubHead?: string;
+  checks?: "passing" | "failing" | "pending" | "none" | "unknown";
+  checksFailed?: number;
+  checksTotal?: number;
+  reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
+  mergeState?: string;
+  draft?: boolean;
+  comments?: number;
+  reviews?: number;
 }
 
 export interface ProjectSummary {

@@ -67,12 +67,48 @@ export function parsePullRequestStatus(
       !Number.isFinite(Date.parse(row.mergedAt)))
   )
     return null;
-  return {
+  const result: PullRequestStatus = {
     url: ref.url,
     state: row.state as PullRequestStatus["state"],
     mergedAt: row.state === "MERGED" ? (row.mergedAt as string) : null,
     checkedAt: row.checkedAt,
   };
+  if (
+    typeof row.githubHead === "string" &&
+    /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(row.githubHead)
+  )
+    result.githubHead = row.githubHead;
+  if (
+    row.checks === "passing" ||
+    row.checks === "failing" ||
+    row.checks === "pending" ||
+    row.checks === "none" ||
+    row.checks === "unknown"
+  )
+    result.checks = row.checks;
+  for (const key of [
+    "checksFailed",
+    "checksTotal",
+    "comments",
+    "reviews",
+  ] as const) {
+    const n = row[key];
+    if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0)
+      result[key] = n;
+  }
+  if (
+    row.reviewDecision === "APPROVED" ||
+    row.reviewDecision === "CHANGES_REQUESTED" ||
+    row.reviewDecision === "REVIEW_REQUIRED"
+  )
+    result.reviewDecision = row.reviewDecision;
+  if (
+    typeof row.mergeState === "string" &&
+    /^[A-Z_]{1,32}$/.test(row.mergeState)
+  )
+    result.mergeState = row.mergeState;
+  if (typeof row.draft === "boolean") result.draft = row.draft;
+  return result;
 }
 
 /** A new delivery URL must never inherit an older PR's merge status. */

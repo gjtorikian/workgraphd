@@ -67,7 +67,9 @@ describe("GitHub PR status lookup", () => {
       "view",
       URL,
       "--json",
-      "url,state,mergedAt",
+      "url,state,mergedAt,headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,isDraft,comments,reviews",
+      "--jq",
+      ".comments |= length | .reviews |= length",
     ]);
   });
 

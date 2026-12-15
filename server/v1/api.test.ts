@@ -154,11 +154,97 @@ afterEach(async () => {
   tmp.cleanup();
 });
 describe("boot and control", () => {
+  it("accepts only a minimal private Slack heartbeat on the active host", async () => {
+    await up(true);
+    const status = {
+      hostId,
+      mode: "live",
+      review: "eyes",
+      work: "hammer_and_wrench",
+      last: {
+        at: new Date().toISOString(),
+        action: "work",
+        outcome: "accepted",
+      },
+    };
+    const send = (extra = {}, client = "slack") =>
+      fetch(base + "/slack/status", {
+        method: "POST",
+        headers: { ...headers, "x-workgraph-client": client },
+        body: JSON.stringify({ ...status, ...extra }),
+      });
+    expect((await send({}, "cli")).status).toBe(403);
+    expect((await send({ hostId: "other" })).status).toBe(400);
+    expect((await send({ text: "secret" })).status).toBe(400);
+    expect(
+      (await send({ last: { ...status.last, user: "secret" } })).status,
+    ).toBe(400);
+    expect((await get("/meta")).slackReactions).toBeUndefined();
+    const before = await get("/brief");
+    expect((await send()).ok).toBe(true);
+    const meta = await get("/meta");
+    expect(meta.slackReactions).toEqual({
+      seenAt: meta.slackLastSeen,
+      mode: status.mode,
+      work: status.work,
+      review: status.review,
+      last: status.last,
+    });
+    expect((await get("/brief")).cursor).toEqual(before.cursor);
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+    await stop();
+    await up(true);
+    expect((await get("/meta")).slackReactions).toBeUndefined();
+  });
+  it("keeps one read cursor across devices and restarts without consuming a later change or the archive", async () => {
+    await up(true);
+    const ack = (cursor: unknown, host = hostId) =>
+      fetch(base + "/brief/read", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ hostId: host, cursor }),
+      });
+    const first = await get("/brief");
+    check("Brief", first);
+    check("Stats", await get("/stats"));
+    expect(first.needs.some((c: any) => c.issueId === id)).toBe(true);
+    expect(first.updates.some((c: any) => c.issueId === old)).toBe(false);
+    expect((await get("/brief")).cursor).toEqual(first.cursor);
+    expect((await ack(first.cursor, "wrong")).status).toBe(400);
+    expect((await ack({ ...first.cursor, through: 99999 })).status).toBe(409);
+    const created = seed(dir, { title: "Added while reading" });
+    for (
+      let n = 0;
+      n < 40 &&
+      !(await get("/work")).issues.some(
+        (c: any) => c.target.issueId === created,
+      );
+      n++
+    )
+      await wait(100);
+    expect((await ack(first.cursor)).ok).toBe(true);
+    const next = await get("/brief");
+    expect(next.updates.map((c: any) => c.issueId)).toEqual([created]);
+    expect((await ack(next.cursor)).ok).toBe(true);
+    expect((await ack(first.cursor)).ok).toBe(true);
+    await stop();
+    await up(true);
+    const again = await get("/brief");
+    expect(again.cursor).toEqual(next.cursor);
+    expect(again.updates).toEqual([]);
+    expect(again.needs.some((c: any) => c.issueId === id)).toBe(true);
+    expect((await get("/brief?hours=1")).updates.length).toBeGreaterThan(0);
+    expect((await get("/brief?hours=0")).code).toBe("invalid_request");
+    expect((await get("/brief")).updates).toEqual([]);
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+  }, 15000);
   it("observes without jobs or store writes, checks auth and refuses a second owner", async () => {
     closeAllStores();
     const file = findDatabase(dir)!,
       before = fs.readFileSync(file);
     await up();
+    for (const route of ["/stats", "/brief"])
+      expect((await fetch(base + route, { headers })).status).toBe(403);
     expect((await fetch(base + "/work")).status).toBe(401);
     expect(
       (
@@ -551,6 +637,106 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
   },
   15000,
 );
+
+it("refreshes only linked PRs, detects a changed head and keeps repeated observations quiet", async () => {
+  const url = "https://github.com/example/demo/pull/91";
+  const original = "a".repeat(40),
+    changed = "b".repeat(40);
+  const reviewed = seed(dir, {
+    title: "Private review",
+    metadata: {
+      pwui_source_url: url,
+      pwui_review_queue: "1",
+      pwui_review_state: "done",
+      workgraphd_review_head: original,
+    },
+  });
+  const file = (name: string) => path.join(tmp.root, name);
+  const write = (overrides = {}) =>
+    fs.writeFileSync(
+      file("pr.json"),
+      JSON.stringify({
+        url,
+        headRefOid: original,
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "REVIEW_REQUIRED",
+        mergeStateStatus: "BLOCKED",
+        statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+        comments: 1,
+        reviews: 0,
+        ...overrides,
+      }),
+    );
+  write();
+  fs.writeFileSync(
+    file("gh"),
+    `#!/bin/sh
+cd "${tmp.root}"
+echo "$1 $2 $3" >> operations
+test "$1 $2 $3" = "pr view ${url}" || exit 1
+cat pr.json
+`,
+  );
+  await up(true, { PWUI_GH_POLL_MS: "600000" });
+  const refresh = async (body = { hostId }) =>
+    fetch(base + "/pull-requests/refresh", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+  expect((await refresh({ hostId: "elsewhere" })).status).toBe(400);
+  const current = async () => {
+    const response = await refresh();
+    expect(response.status).toBe(200);
+    const snapshot = (await response.json()) as any;
+    return snapshot.issues.find((c: any) => c.target.issueId === reviewed);
+  };
+  const one = await current();
+  expect(one.actions).toContain("merge");
+  expect(one.pullRequest).toMatchObject({
+    headSha: original,
+    githubHead: original,
+    checks: "passing",
+  });
+  const before = await get("/brief");
+  expect((await current()).target).toEqual(one.target);
+  expect((await get("/brief")).cursor).toEqual(before.cursor);
+  write({
+    headRefOid: changed,
+    reviewDecision: "CHANGES_REQUESTED",
+    statusCheckRollup: [{ __typename: "StatusContext", state: "FAILURE" }],
+    comments: 2,
+    reviews: 1,
+  });
+  const two = await current();
+  expect(two.pullRequest).toMatchObject({
+    headSha: original,
+    githubHead: changed,
+    changed: true,
+    checks: "failing",
+    checksFailed: 1,
+  });
+  expect(two.target.version).not.toBe(one.target.version);
+  expect(two.actions).not.toContain("merge");
+  expect(two.actions).toContain("review-again");
+  const after = await get("/brief");
+  const updates = after.updates.find(
+    (row: any) => row.issueId === reviewed,
+  ).changes;
+  expect(updates.map((c: any) => c.kind)).toEqual(
+    expect.arrayContaining(["github", "new-head", "discussion"]),
+  );
+  expect(updates.find((c: any) => c.kind === "github").summary).toContain(
+    "changes requested",
+  );
+  expect((await current()).target).toEqual(two.target);
+  expect((await get("/brief")).cursor).toEqual(after.cursor);
+  expect(
+    new Set(fs.readFileSync(file("operations"), "utf8").trim().split("\n")),
+  ).toEqual(new Set(["pr view " + url]));
+  expect(fs.existsSync(file("spawned"))).toBe(false);
+});
 
 it("limits Rex approval and squash merge to a confirmed, current review with passing checks", async () => {
   const url = "https://github.com/example/demo/pull/91";
@@ -1366,7 +1552,7 @@ esac
       `#!/bin/sh
 case " $* " in *" --no-tools "*) ;; *) exit 1;; esac
 grep -q test_patch_contents || exit 1
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Reviewed"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","model":"test","usage":{"input":5,"output":2,"cost":{"total":0.07}},"content":[{"type":"text","text":"Reviewed"}]}}'
 `,
     );
     await up(true);
@@ -1387,6 +1573,21 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     expect(detail.result).toBe("Reviewed");
     expect(detail.issue.actions).not.toContain("merge");
     expect(JSON.stringify(detail)).not.toContain("test_patch_contents");
+    const stats = await get("/stats");
+    expect(stats.reviews).toEqual({ completed: 1, failed: 0 });
+    expect(stats.totals.reviewed).toBe(0);
+    expect(stats.cost).toMatchObject({ priced: 1, usd: 0.07, tokens: 7 });
+    const brief = await get("/brief");
+    expect(brief.cost).toEqual(stats.cost);
+    const ack = await fetch(base + "/brief/read", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ hostId, cursor: brief.cursor }),
+    });
+    expect(ack.ok).toBe(true);
+    expect((await get("/brief")).cost.usd).toBeNull();
+    expect((await get("/brief?hours=1")).cost).toEqual(stats.cost);
+    expect((await get("/stats")).cost).toEqual(stats.cost);
     expect((await get("/work")).projects).toHaveLength(1);
   });
   it("refuses previews and run commands on observers", async () => {

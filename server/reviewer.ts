@@ -18,7 +18,7 @@
  */
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
-import { eventsOf } from "./v1/observer.ts";
+import { eventsOf, recordMessageUsage } from "./v1/observer.ts";
 import { clean, now, type Journal } from "./v1/journal.ts";
 import { headFor, reviewPatch } from "./github.ts";
 import { spawn, type SpawnOptions } from "node:child_process";
@@ -284,6 +284,10 @@ export function createReviewer(deps: ReviewerDeps): Reviewer {
             event.message?.role !== "assistant"
           )
             return;
+          if (event.type === "message_end")
+            deps.journal?.observe(() =>
+              recordMessageUsage(deps.journal!, trace(job), event.message),
+            );
           const entries = eventsOf(event);
           for (const e of entries) {
             if (e.kind === "tool-start" && event.type === "message_end")

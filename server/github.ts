@@ -155,6 +155,64 @@ export function setGhRunner(next: GhRunner): GhRunner {
   return prev;
 }
 
+// A display hint only. Approval and merge always re-read the exact head and
+// enforce checkedHead's stricter policy at the moment of the requested write.
+export function checkSummary(rows: unknown) {
+  if (!Array.isArray(rows)) return {};
+  let failed = 0,
+    pending = 0,
+    unknown = 0,
+    passed = 0;
+  for (const check of rows) {
+    const result =
+      check?.__typename === "CheckRun"
+        ? check.status === "COMPLETED"
+          ? check.conclusion
+          : check.status
+        : check?.__typename === "StatusContext"
+          ? check.state
+          : undefined;
+    if (
+      [
+        "ERROR",
+        "FAILURE",
+        "CANCELLED",
+        "TIMED_OUT",
+        "ACTION_REQUIRED",
+        "STARTUP_FAILURE",
+        "STALE",
+      ].includes(result)
+    )
+      failed++;
+    else if (
+      [
+        "QUEUED",
+        "PENDING",
+        "WAITING",
+        "IN_PROGRESS",
+        "REQUESTED",
+        "EXPECTED",
+      ].includes(result)
+    )
+      pending++;
+    else if (result === "SUCCESS") passed++;
+    else if (result !== "NEUTRAL" && result !== "SKIPPED") unknown++;
+  }
+  return {
+    checks: !rows.length
+      ? "none"
+      : failed
+        ? "failing"
+        : pending
+          ? "pending"
+          : unknown || !passed
+            ? "unknown"
+            : "passing",
+    checksFailed: failed,
+    checksTotal: rows.length,
+  };
+}
+
 /** Query a specific linked PR; absence from an open-list page proves nothing. */
 export async function fetchGithubPullRequest(
   cwd: string,
@@ -168,11 +226,17 @@ export async function fetchGithubPullRequest(
       "view",
       ref.url,
       "--json",
-      "url,state,mergedAt",
+      "url,state,mergedAt,headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,isDraft,comments,reviews",
+      "--jq",
+      ".comments |= length | .reviews |= length",
     ]),
   );
   const status = parsePullRequestStatus({
     ...raw,
+    ...checkSummary(raw?.statusCheckRollup),
+    githubHead: raw?.headRefOid,
+    mergeState: raw?.mergeStateStatus,
+    draft: raw?.isDraft,
     checkedAt: new Date().toISOString(),
   });
   if (!status || status.url.toLowerCase() !== ref.url.toLowerCase())
