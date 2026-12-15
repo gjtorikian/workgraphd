@@ -59,12 +59,53 @@ export type Deliver = {
   confirmed: true;
 };
 
-// An exact delivery instruction is a command. Never forward it to a worker
-// as a request to act on the operator's GitHub account.
+function commandText(text: string) {
+  const command = text
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^(?:ok(?:ay)?|yes|sure),? /, "")
+    .replace(/^please /, "")
+    .replace(/^go ahead and /, "");
+  // A bare verb in "push and pop" or "merge and sort" is ambiguous.
+  // Require a complete instruction or an explicit object in this case.
+  return /^(?:push|merge)(?: (?:and|then|&) |[,;] )/.test(command)
+    ? ""
+    : command;
+}
+
+// A leading delivery instruction can include a second request ("open the
+// PR, babysit"). Block the whole message before it interrupts ongoing work.
+// Only an explicit preview and confirmation can publish. Keep "open a PR
+// template" and "push notifications" available as ordinary coding requests.
+const endOfAction = String.raw`(?:,? please)?(?:[.!?]*$|[.!?,;] | (?:and|then|&) )`;
+const openCommand = new RegExp(
+  `^(?:make|open|create) (?:a |the )?(?:pr|pull request)${endOfAction}`,
+);
 export function deliveryIntent(text = "") {
-  return /^(please )?(make|open|create) (a |the )?(pr|pull request)( please)?[.!?]*$/i.test(
-    text.trim().replace(/\s+/g, " "),
-  );
+  return openCommand.test(commandText(text));
+}
+
+const changePhrase =
+  "(?: (?:it|(?:the|this|that|these|those) (?:changes?|fix|commit)|this|that))?";
+const commitFirst = String.raw`(?:(?:make (?:a |the )?)?commit${changePhrase}(?: and|,? then|,| &| \+)? )?`;
+const pushTarget = String.raw`(?: to (?:(?:the|this|that) )?(?:(?:existing|current) )?(?:branch|pr|pull request|origin|github)(?: #\d+)?)?`;
+const pushCommand = new RegExp(
+  `^${commitFirst}push${changePhrase}${pushTarget}${endOfAction}`,
+);
+
+// An existing branch update cannot use the new-PR delivery path.
+export function pushIntent(text = "") {
+  return pushCommand.test(commandText(text));
+}
+
+// PR reviews have a separate, confirmed merge command. Never send a merge
+// shortcut from an implementation card back through coding and review.
+const mergeCommand = new RegExp(
+  `^(?:/merge|(?:approve (?:and|&) )?(?:squash )?merge(?: (?:it|this|(?:the|this) (?:pr|pull request)))?)${endOfAction}`,
+);
+export function mergeIntent(text = "") {
+  return mergeCommand.test(commandText(text));
 }
 
 function refused(message: string): never {
@@ -226,6 +267,71 @@ export function previewDelivery(s: DeliverySource) {
   return { action, stat };
 }
 
+async function prepareCommit(
+  s: DeliverySource,
+  a: Deliver,
+  baseEnv: NodeJS.ProcessEnv,
+) {
+  // commit-tree ignores commit.gpgSign without an explicit -S. Read the
+  // operator's effective repo config, including conditional includes. A
+  // one-off task has a private clone which must retain its own objects.
+  let sign: boolean;
+  try {
+    sign =
+      git(
+        s.source,
+        "config",
+        "--type=bool",
+        "--default=false",
+        "--get",
+        "commit.gpgSign",
+      ) === "true";
+  } catch {
+    return refused(
+      "Cannot read Git commit.gpgSign. Check the repository's signing configuration. Nothing was pushed.",
+    );
+  }
+  const env = { ...baseEnv };
+  if (s.source !== s.cwd) {
+    env.GIT_OBJECT_DIRECTORY = git(
+      s.cwd,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "objects",
+    );
+  }
+  const args = ["--no-replace-objects", "commit-tree"];
+  if (sign) args.push("-S");
+  args.push(a.tree, "-p", a.baseCommit, "-m", a.title);
+  let commit: string;
+  try {
+    // Keep serving the Inbox while waiting for the operator's signer.
+    const { stdout } = await exec("git", args, {
+      cwd: s.source,
+      env,
+      timeout: 25_000,
+      killSignal: "SIGKILL",
+    });
+    commit = stdout.trim();
+  } catch {
+    return refused(
+      sign
+        ? "Git could not create a signed commit. Check your signing key, unlock or approve the signer and retry. Nothing was pushed."
+        : "Unable to prepare the reviewed commit. Nothing was pushed.",
+    );
+  }
+  if (!sha(commit)) return refused("Unable to prepare the reviewed commit.");
+  if (
+    sign &&
+    !/^gpgsig(?:-sha256)? /m.test(
+      git(s.cwd, "cat-file", "commit", commit).split("\n\n", 1)[0]!,
+    )
+  )
+    return refused("Git returned an unsigned commit. Nothing was pushed.");
+  return commit;
+}
+
 export async function publish(
   a: Deliver,
   getSource: () => DeliverySource,
@@ -271,16 +377,7 @@ export async function publish(
     return refused(
       "The delivery branch already exists. Inspect it before continuing.",
     );
-  const commit = git(
-    s.cwd,
-    "commit-tree",
-    a.tree,
-    "-p",
-    a.baseCommit,
-    "-m",
-    a.title,
-  );
-  if (!sha(commit)) return refused("Unable to prepare the reviewed commit.");
+  const commit = await prepareCommit(s, a, opts.env);
   recheck();
   // An empty expected value means create-only. Even a concurrent writer
   // creating the branch after ls-remote cannot have its work replaced.

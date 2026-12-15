@@ -314,6 +314,56 @@ describe("human issue controls", () => {
     ).toBe(true);
   });
 
+  it.each(["manual", "kept", "published"])(
+    "accepts feedback after the coordinator exits for a completed %s result",
+    async (delivery) => {
+      const f = fixture(
+        { status: "closed" },
+        {
+          workgraph_phase: "accepted",
+          workgraph_delivery: delivery,
+        },
+      );
+      const result = await followUpIssue(
+        f.dir,
+        f.id,
+        "Update the tests",
+        async () => ({ warning: "Coordinator offline" }),
+      );
+      expect(result.warning).toBeNull();
+      expect(result.issue.phase).toBe("ready");
+      expect(result.issue.metadata.workgraph_halt_unconfirmed).toBe(false);
+      expect(result.issue.metadata.workgraph_followup_instructions).toBe(
+        "Update the tests",
+      );
+    },
+  );
+
+  it.each<Record<string, string | number | boolean>>([
+    { lease_holder: "run/different" },
+    { workgraph_outcome_status: "pending" },
+    { workgraph_halt_unconfirmed: true },
+    { workgraph_delivery: "automatic" },
+    { workgraph_phase: "reviewing" },
+  ])(
+    "still requires confirmation when a closed card may have active work (%o)",
+    async (metadata) => {
+      const f = fixture(
+        { status: "closed" },
+        {
+          workgraph_phase: "accepted",
+          workgraph_delivery: "manual",
+          ...metadata,
+        },
+      );
+      const halted = await haltIssue(f.dir, f.id, async () => ({
+        warning: "Coordinator offline",
+      }));
+      expect(halted.warning).toBe("Coordinator offline");
+      expect(halted.issue.metadata.workgraph_halt_unconfirmed).toBe(true);
+    },
+  );
+
   it("keeps an unconfirmed stop blocked across retries until cancellation succeeds", async () => {
     const f = fixture();
     const fail = async () => ({ warning: "Worker did not stop" });

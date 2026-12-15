@@ -29,6 +29,10 @@ New implementations use `planned` unless System One reports at least 60% probabi
 
 The Inbox projects a closed, accepted issue with matching proof as **verified**. `workg diff REF` compares the reviewed Git tree with its base. `workg close REF` archives it locally. `workg deliver REF --preview` reads only local data. After operator confirmation, the versioned `deliver` command checks the proof and GitHub destination again, verifies the branch is unused and the remote base matches, creates a commit from the reviewed tree, pushes a new branch and opens one pull request with `gh`. It never merges. An uncertain response leaves a receipt for inspection and blocks another publication attempt for the issue.
 
+Delivery honors `commit.gpgSign` in the original checkout, including repository-specific signing keys for one-off tasks. A required signature must succeed before the push. If Git cannot sign, the verified change stays local and can be retried. The preview never signs. A remote using SSH may also require separate approval to read or push. For example, a locked 1Password vault can block either step even when the app remembers a previous approval.
+
+An instruction such as `make the commit and push` does not authorize a worker to update an existing branch. The host declines that request before it can interrupt the reviewed result. Use the delivery preview to open a new PR, or update the intended existing branch separately.
+
 ### Workspace search
 
 Run `workg workspaces add ~/Developer/platform --name "acme monorepo"` to name a trusted Git checkout without subscribing. Use `workg workspaces` to list names or `workg workspaces remove "acme monorepo"` to forget a name. The CLI uses the host's authenticated `/workspaces` read and versioned command API. The resolver reads `workspaces.json` beside the service profile at preview time. The default search roots are `~/Developer`, `~/src` and `~/code`.

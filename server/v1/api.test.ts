@@ -1,9 +1,16 @@
-import { it, expect, beforeEach, afterEach, describe } from "vitest";
+import { it, expect, beforeEach, afterEach, describe, vi } from "vitest";
 import { scratch, seed, stored, type Scratch } from "../testStore.ts";
 import { retained } from "../fixtures/retained.ts";
 import { Journal, hash } from "./journal.ts";
 import { Observer, eventsOf } from "./observer.ts";
 import { validator } from "./commands.ts";
+import {
+  deliveryIntent,
+  mergeIntent,
+  publish,
+  pushIntent,
+} from "./delivery.ts";
+import { normalizeIssue } from "../normalize.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -1300,12 +1307,187 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
     expect((await submit(a)).status).toBe(409);
     expect(calls()).toEqual(["ls-remote", "push", "gh"]);
     expect(git("-C", bare, "show", a.branch + ":notes.txt")).toBe("reviewed");
+    expect(git("-C", bare, "cat-file", "commit", a.branch)).not.toMatch(
+      /^gpgsig /m,
+    );
     expect(git("-C", bare, "rev-parse", a.branch + "^")).toBe(a.baseCommit);
     expect(git("-C", bare, "rev-parse", "main")).toBe(a.baseCommit);
     expect(git("show", ":notes.txt")).toBe("private draft");
     expect((await get(pathFor)).issue.actions).not.toContain("deliver");
     expect(stored(dir, change).metadata.workgraph_delivery).toBe("published");
   }, 15000);
+  it("signs the reviewed Git tree with the configured SSH signer", async () => {
+    const { git, bare, pathFor, calls } = await result();
+    const key = path.join(tmp.root, "throwaway");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+    git("config", "commit.gpgSign", "yes");
+    git("config", "gpg.format", "ssh");
+    git("config", "user.signingkey", key);
+    const action = (await get(pathFor + "/delivery")).action;
+    expect(calls()).toEqual([]);
+    expect((await submit(action)).body.state).toBe("applied");
+    const signers = path.join(tmp.root, "allowed_signers");
+    fs.writeFileSync(
+      signers,
+      "dev@example.com " + fs.readFileSync(key + ".pub", "utf8"),
+    );
+    git(
+      "-C",
+      bare,
+      "-c",
+      "gpg.ssh.allowedSignersFile=" + signers,
+      "verify-commit",
+      action.branch,
+    );
+    expect(git("-C", bare, "rev-parse", action.branch + "^{tree}")).toBe(
+      action.tree,
+    );
+    expect(calls()).toEqual(["ls-remote", "push", "gh"]);
+  }, 15000);
+
+  it("uses the source checkout's signing policy while keeping a one-off task's Git objects private", async () => {
+    const { git, bare, pathFor, change } = await result();
+    const source = path.join(tmp.root, "source");
+    const original = committed(source);
+    original("remote", "add", "origin", "https://github.com/example/demo.git");
+    const key = path.join(tmp.root, "one-off-signing");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+    original("config", "commit.gpgSign", "true");
+    original("config", "gpg.format", "ssh");
+    original("config", "user.signingkey", key);
+    git("config", "commit.gpgSign", "false");
+    const a = (await get(pathFor + "/delivery")).action;
+    const getSource = () => ({
+      source,
+      cwd: dir,
+      repo: a.repository,
+      target: a.target,
+      issue: normalizeIssue(stored(dir, change)),
+    });
+    const external = vi.fn();
+    try {
+      vi.stubEnv("PATH", tmp.root + ":" + process.env.PATH);
+      vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
+      vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+      await publish(a, getSource, external);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(external).toHaveBeenCalledOnce();
+    const sha = git("-C", bare, "rev-parse", a.branch);
+    expect(git("cat-file", "commit", sha)).toMatch(
+      /^gpgsig -----BEGIN SSH SIGNATURE-----/m,
+    );
+    expect(() => original("cat-file", "-t", sha)).toThrow();
+  }, 15000);
+
+  it("leaves a verified change available if the signer declines or its configuration is invalid", async () => {
+    const { pathFor, git, bare, calls } = await result();
+    git("config", "commit.gpgSign", "true");
+    git("config", "gpg.format", "ssh");
+    git("config", "user.signingkey", path.join(tmp.root, "unavailable"));
+    git("config", "gpg.ssh.program", "/usr/bin/false");
+    const action = (await get(pathFor + "/delivery")).action;
+    const rejected = await submit(action);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.message).toContain("Nothing was pushed");
+    expect((await get(pathFor)).issue.actions).toContain("deliver");
+    expect(calls()).toEqual(["ls-remote"]);
+    expect(git("-C", bare, "branch", "--list", action.branch)).toBe("");
+    git("config", "commit.gpgSign", "invalid");
+    expect((await submit(action)).status).toBe(409);
+    expect(calls()).not.toContain("push");
+    git("config", "commit.gpgSign", "false");
+    expect((await submit(action)).body.state).toBe("applied");
+    expect(git("-C", bare, "cat-file", "commit", action.branch)).not.toMatch(
+      /^gpgsig /m,
+    );
+  }, 15000);
+
+  it("leaves requests about push behavior and code changes to the worker", () => {
+    for (const text of [
+      "open the PR template, check the headings",
+      "don't open a PR",
+      "create a PR review tool",
+      "Fix it and open a PR",
+    ])
+      expect(deliveryIntent(text), text).toBe(false);
+    for (const text of [
+      "push notifications",
+      "push and pop items from the stack",
+      "push.ts needs more tests",
+      "push this value into the list",
+      "do not push that change",
+      "explain how to push the changes",
+      "OK, fix the test and push",
+      "push that change detection logic into the parser",
+    ])
+      expect(pushIntent(text), text).toBe(false);
+    for (const text of [
+      "merge the two lists",
+      "merge and sort both arrays",
+      "do not merge",
+      "merge it into a map",
+    ])
+      expect(mergeIntent(text), text).toBe(false);
+  });
+
+  it("keeps the verified result when a follow-up asks to commit and push or merge", async () => {
+    const { pathFor, calls } = await result();
+    const { target } = (await get(pathFor)).issue;
+    for (const instructions of [
+      "make the commit and push",
+      "Please commit and push.",
+      "push it",
+      "ok push that change",
+      "Okay, please push those changes!",
+      "commit this change and push it please",
+      "yes, push to the existing branch",
+      "push the fix to the PR",
+      "push it, then monitor CI",
+    ]) {
+      const rejected = await submit({
+        kind: "follow-up",
+        target,
+        instructions,
+      });
+      expect(rejected.status).toBe(409);
+      expect(rejected.body.message).toContain("existing branch");
+    }
+    for (const instructions of [
+      "merge it",
+      "/merge",
+      "Approve and merge!",
+      "merge it and watch CI",
+    ]) {
+      const rejected = await submit({
+        kind: "follow-up",
+        target,
+        instructions,
+      });
+      expect(rejected.status).toBe(409);
+      expect(rejected.body.message).toContain("PR review");
+    }
+    for (const instructions of [
+      "open  the PR, babysit",
+      "please make a PR and watch the checks",
+      "OK, open a pull request. Then report back.",
+    ]) {
+      const rejected = await submit({
+        kind: "follow-up",
+        target,
+        instructions,
+      });
+      expect(rejected.status).toBe(409);
+      expect(rejected.body.message).toContain("make a PR");
+    }
+    const after = (await get(pathFor)).issue;
+    expect(after.target).toEqual(target);
+    expect(after.actions).toContain("deliver");
+    expect(calls()).toEqual([]);
+  }, 15000);
+
   it("cannot deliver a stale proof, a disabled review, a changed origin or an archived result", async () => {
     const { pathFor, proof, stamp, git, calls } = await result();
     const a = (await get(pathFor + "/delivery")).action;

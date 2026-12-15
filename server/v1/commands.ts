@@ -1,6 +1,8 @@
 import {
   deliveryIntent,
+  mergeIntent,
   publish,
+  pushIntent,
   waitingForDelivery,
   type Deliver,
 } from "./delivery.ts";
@@ -146,14 +148,22 @@ export class Commands {
       try {
         if (j.unknown().some((u) => u.scope === scope))
           conflict("Inspect unresolved command");
-        if (
-          (["run", "create"].includes(a.kind) &&
-            deliveryIntent(a.description)) ||
-          (["follow-up", "answer"].includes(a.kind) &&
-            deliveryIntent(a.instructions))
-        )
+        const request = ["run", "create"].includes(a.kind)
+          ? a.description
+          : ["follow-up", "answer"].includes(a.kind)
+            ? a.instructions
+            : undefined;
+        if (pushIntent(request))
           conflict(
-            "Select a verified change and use workg deliver REF to preview a PR.",
+            "Nothing pushed. Use Git to update an existing branch. For a new PR, preview the verified change with workg deliver REF.",
+          );
+        if (a.kind === "follow-up" && mergeIntent(request))
+          conflict(
+            "Nothing merged. Open the PR review for the current commit and confirm the merge there. This task is unchanged.",
+          );
+        if (deliveryIntent(request))
+          conflict(
+            'Use "make a PR" on its own once the change is verified. Workgraph tracks checks after publication. This request started nothing.',
           );
         if (a.kind === "workspace-add" || a.kind === "workspace-remove") {
           if (!this.view.tasks)

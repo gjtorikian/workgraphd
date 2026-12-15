@@ -86,10 +86,24 @@ export async function haltIssue(
     );
     return { before, epoch, workflowRunId };
   });
+  // Judgment closes a manual run without clearing the last holder in the
+  // store. The coordinator may already have exited by the next follow-up.
+  // Only that completed run's own lease is historical. A different holder,
+  // pending outcome or earlier unconfirmed stop still requires cancellation.
+  const delivery = before.metadata.workgraph_delivery;
+  const finished =
+    before.status === "closed" &&
+    before.phase === "accepted" &&
+    (delivery === "manual" ||
+      delivery === "kept" ||
+      delivery === "published") &&
+    before.metadata[OUTCOME_STATUS_KEY] !== "pending" &&
+    workflowRunId !== undefined &&
+    before.lease?.holder === workflowRunId;
   const mayBeRunning =
     before.metadata.workgraph_halt_unconfirmed === true ||
     before.metadata.workgraph_halt_unconfirmed === "true" ||
-    Boolean(before.lease?.holder) ||
+    (Boolean(before.lease?.holder) && !finished) ||
     ["planning", "implementing", "reviewing", "revising", "verifying"].includes(
       before.phase ?? "",
     );
