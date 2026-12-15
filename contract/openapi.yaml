@@ -688,7 +688,15 @@ components:
           properties:
             state: { type: string, enum: [removed, kept, missing] }
             reason: { type: string }
-        result: { type: string }
+        result:
+          type: string
+          description: Public task output or the saved Markdown report for the current implementation.
+        resultTraceId:
+          allOf: [{ $ref: '#/components/schemas/Id' }]
+          description: Execution trace for a saved implementation report, when available.
+        failedCheckOutput:
+          type: string
+          description: Saved command and log tail for the current attempt's failed verification check.
         turns: { type: array, items: { type: object } }
         executions: { type: array, items: { $ref: '#/components/schemas/Execution' } }
         artifacts: { type: array, items: { $ref: '#/components/schemas/Artifact' } }

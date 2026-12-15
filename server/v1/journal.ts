@@ -84,7 +84,12 @@ export interface Receipt {
   results: Result[];
   warnings: string[];
 }
-const settled = new Set(["succeeded", "failed", "interrupted", "finished"]);
+export const settled: ReadonlySet<string> = new Set([
+  "succeeded",
+  "failed",
+  "interrupted",
+  "finished",
+]);
 export class Journal {
   db: DatabaseSync;
   degraded = false;

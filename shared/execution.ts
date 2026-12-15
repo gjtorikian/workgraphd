@@ -184,6 +184,7 @@ export function executionView(
   const coordinator = context.coordinator;
   if (
     context.active &&
+    (!execution || !TERMINAL.has(execution.state)) &&
     context.expiresAt &&
     Date.parse(context.expiresAt) <= now
   )

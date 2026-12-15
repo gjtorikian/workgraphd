@@ -46,7 +46,25 @@ Run `workg workspaces add ~/Developer/platform --name "acme monorepo"` to name a
 
 Roots replace the defaults. A bounded search checks up to three directory levels, skipping symlinks, hidden folders and checkout contents. Exact aliases and explicit paths skip the model. For other requests a tool-free Pi invocation extracts repository names from the request. The host resolves local paths, returns choices for ambiguity and rechecks workspace identity before launching work.
 
+### Reading implementation reports
+
+Inbox rows carry a short activity preview. Opening the issue or running `workg show REF` reads the public Markdown output for its current successful implementation or revision. The host checks the project session directory, recorded execution and output preview before opening the report in the client. Missing, expired, oversized (over 1 MiB) or mismatched reports leave the preview available. Metadata-only projects omit the report. For an accepted change, the detail also includes any saved findings from the review recorded for that tree.
+
 ### On-demand PR reviews
+
+With the `slack-review-links` capability, `POST /api/v1/task-plans` accepts a Slack message permalink alone or after `review`. The host looks up that message with Pi's `slack_read_thread`, verifies the channel and timestamp, then resolves one distinct GitHub PR through the usual GitHub lookup. The preview includes `via: "slack"`. The submitted review contains the pinned GitHub target. No Slack text, permalink or MCP credentials go to the reviewer. Missing, ambiguous or inaccessible links stop before workspace inference.
+
+The host uses the installed Pi package's MCP runtime and OAuth store in a short-lived process. This integration was tested with Pi 1.6.0 from Homebrew. Pi's CLI currently has no command to invoke one MCP tool. A package layout or Slack response format change can make lookups unavailable. Use `pi mcp list` and, if needed, `pi mcp login slack` on the work host. The global server must be named `slack`, use `https://mcp.slack.com/mcp` and permit `slack_read_thread`. The lookup ignores project configuration and never calls a model or a Slack write tool.
+
+Task workers still use `--no-mcp`. An allowlist of built-in file tools alone can leave additional MCP tools available, including tools that post messages. The separate Slack reaction client supplies GitHub links or explicit work requests. Its bot token and channel membership play no role in the operator's permalink lookup.
+
+### Slack thread imports
+
+With `slack-thread-imports`, an explicit `workg import PROJECT "$link"` uses the same Pi connection to copy the full discussion into a project issue and start work. The link can point to the parent or any reply. The host follows Slack pagination, verifies the parent and linked message and rejects incomplete results before creating issues. The description holds the thread text and author labels returned by Slack, including text beyond the usual 10,000-character import limit. No attachments are downloaded.
+
+The parent timestamp and channel identify the thread within each project. Existing issues imported from a reply are recognized by their saved Slack URL. Repeated imports keep the original snapshot unless you explicitly request a duplicate. Workgraph never polls Slack for subsequent replies. Personal lookups use Pi's OAuth store. Keep any bot credentials in the independent reaction client.
+
+### Review context and standalone tasks
 
 A subscription takes precedence. Otherwise the host matches the base repository against the GitHub `origin` of explicitly named checkout roots with a commit. Exactly one matching checkout gives a requested review the PR title, description, pinned patch and three tools for committed files. The host uses the first available local commit in this order — PR head, PR base, checkout HEAD. The review records that commit and reuses it on follow-up. The patch determines what changed.
 

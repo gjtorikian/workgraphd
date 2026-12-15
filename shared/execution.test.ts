@@ -156,6 +156,21 @@ describe("worker execution evidence", () => {
         ?.executionId,
     ).toBe("author");
   });
+  it("keeps the final outcome when a completed worker's reservation expires", () => {
+    for (const state of ["succeeded", "failed", "finished"] as const) {
+      const [execution] = retainExecution(
+        [],
+        entry(0, { kind: "lifecycle", executionState: state }),
+      );
+      expect(
+        executionView(execution, Date.parse(at(10)), {
+          active: true,
+          expiresAt: at(5),
+          coordinator: { state: "stopped", startedAt: at(0), error: null },
+        }).state,
+      ).toBe(state);
+    }
+  });
   it("marks expired reservations and a known stopped coordinator as interrupted", () => {
     const execution = retainExecution([], entry(0))[0];
     expect(

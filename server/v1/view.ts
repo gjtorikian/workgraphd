@@ -24,7 +24,7 @@ import {
   parsePullRequestUrl,
 } from "../../shared/pullRequest.ts";
 import { reviewInFlight, reviewState } from "../../shared/review.ts";
-import { isReviewQueue } from "../../shared/source.ts";
+import { isReviewQueue, SOURCE_KEY } from "../../shared/source.ts";
 import type { Issue, RunStatus, RunSummary } from "../../shared/types.ts";
 import { collectWork } from "../work.ts";
 import { approveGuard } from "../workgraph.ts";
@@ -38,7 +38,8 @@ import type { Registry } from "../registry.ts";
 import type { ProjectStore } from "../projectStore.ts";
 import type { PullRequestCache } from "../pullRequests.ts";
 import { openPulls } from "../github.ts";
-import { hash, clean, Journal } from "./journal.ts";
+import { hash, clean, Journal, settled } from "./journal.ts";
+import { acceptedReview, workerReport } from "./workerReport.ts";
 
 const exec = promisify(execFile);
 export const allCommands = [
@@ -361,7 +362,12 @@ export class View {
               (reviewInFlight(i) || e.runId === m.workgraph_workflow_run_id),
           )
       : undefined;
-    if (worker && current)
+    if (
+      worker &&
+      current &&
+      worker.executionId === current.executionId &&
+      !settled.has(current.state)
+    )
       current = {
         ...current,
         state: executionView(worker, time, {
@@ -539,7 +545,7 @@ export class View {
       repo: this.repos.get(p),
     };
   }
-  detail(p: string, id: string) {
+  async detail(p: string, id: string) {
     const root = this.entry(p).path,
       i = this.raw(p, id);
     // A coordinator can commit between Inbox polls. A caller that just saw
@@ -648,23 +654,78 @@ export class View {
         );
       }
     }
+    const executions = this.journal.executions(p, id);
+    const completed = events.findLast(
+      (e) =>
+        e.kind === "lease" &&
+        e.label === "run-completed" &&
+        e.executionId &&
+        e.executionId === i.metadata.workgraph_active_execution_id &&
+        e.workflowRunId &&
+        e.workflowRunId === i.metadata.workgraph_workflow_run_id,
+    );
+    const trace =
+      completed &&
+      executions.find(
+        (r) =>
+          r.executionId === completed.executionId &&
+          r.runId === completed.workflowRunId,
+      );
+    const includeReports =
+      !this.reviewSession && !this.journal.metadataOnly.has(p);
+    const visible =
+      includeReports &&
+      trace &&
+      trace.coverage !== "expired" &&
+      !pendingDecision(i);
+    const result =
+      visible && completed ? await workerReport(root, completed) : undefined;
+    // A check can fail after the implementation itself succeeded. Surface
+    // the saved error from that attempt, never a previous failure's log.
+    const check =
+      visible && completed && i.phase === "escalated"
+        ? events
+            .slice(events.indexOf(completed) + 1)
+            .findLast(
+              (e) =>
+                e.workflowRunId === completed.workflowRunId &&
+                e.proof?.record === "receipt",
+            )?.proof
+        : undefined;
+    const failedCheckOutput =
+      check?.record === "receipt" && !check.passed && check.logTail
+        ? clean(
+            [check.command, check.logTail].filter(Boolean).join("\n"),
+            65536,
+          )
+        : undefined;
+    const verdict =
+      includeReports && issue.attention?.kind === "verified"
+        ? acceptedReview(i, events)
+        : undefined;
     return {
       issue,
-      description: clean(i.description || "", 100000),
+      result,
+      resultTraceId: result ? trace.traceId : undefined,
+      failedCheckOutput,
+      description: clean(
+        i.description || "",
+        i.metadata[SOURCE_KEY] === "slack" ? i.description?.length : 100000,
+      ),
       acceptanceCriteria: clean(i.acceptance || "", 20000),
       plan,
       planning: planningFor(i),
       review:
         review ??
         (waitingForDelivery(i)
-          ? clean(String(i.metadata.workgraph_last_verdict || ""))
+          ? (verdict ?? clean(String(i.metadata.workgraph_last_verdict || "")))
           : undefined),
       workspace:
         typeof i.metadata.workgraph_workspace_path === "string"
           ? clean(i.metadata.workgraph_workspace_path)
           : undefined,
       artifacts,
-      executions: this.journal.executions(p, id),
+      executions,
     };
   }
   async targets(q: {

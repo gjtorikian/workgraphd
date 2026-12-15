@@ -161,6 +161,221 @@ afterEach(async () => {
   await stop();
   tmp.cleanup();
 });
+describe("implementation reports", () => {
+  function report() {
+    const folder = path.join(
+      tmp.piHome,
+      "sessions",
+      "--" + dir.slice(1).replace(/[/\\:]/g, "-") + "--",
+      "subagent-artifacts",
+    );
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, randomUUID() + "_worker_0_output.md");
+    const text =
+      "## Changes\n" +
+      "Built the package.\n".repeat(38) +
+      "\n**Checks run**\n\nAll passed.\n\n**Risks**\n\nNot deployed.\n\n**Next step**\n\nInspect the diff.";
+    fs.writeFileSync(file, text + "\n\ntoken=ghp_abcdefghi");
+    const event = {
+      role: "implementer",
+      outcome: "success",
+      executionId: "worker",
+      workflowRunId: "run",
+      artifacts: [
+        file.replace("_output", "_input"),
+        file,
+        file.replace("_output.md", "_transcript.jsonl"),
+      ],
+      evidence: [text.slice(0, 500) + "…"],
+    };
+    const issueId = seed(dir, {
+      title: "Finish build",
+      status: "closed",
+      metadata: {
+        workgraph_lifecycle_version: 1,
+        workgraph_phase: "accepted",
+        workgraph_active_execution_id: event.executionId,
+        workgraph_workflow_run_id: event.workflowRunId,
+      },
+    });
+    const record = (data: typeof event) =>
+      addComment(
+        dir,
+        issueId,
+        "workgraph-lease run-completed " + JSON.stringify(data),
+      );
+    record(event);
+    return {
+      route: "/projects/demo/issues/" + issueId,
+      event,
+      record,
+      text,
+      file,
+    };
+  }
+  it("loads the saved public answer only in detail and ties it to the exact attempt", async () => {
+    const { route, event, record, text, file } = report();
+    record({ ...event, workflowRunId: "older", artifacts: [] });
+    record({ ...event, executionId: "different", artifacts: [] });
+    await up();
+    const d = await get(route);
+    check("Detail", d);
+    expect(d.result).toBe(text + "\n\ntoken=[redacted]");
+    expect(d.resultTraceId).toBe(
+      d.executions.find(
+        (r: any) => r.runId === "run" && r.executionId === "worker",
+      ).traceId,
+    );
+    expect(JSON.stringify(d)).not.toContain(file);
+    const snapshot = await get("/work?include=all");
+    expect(
+      snapshot.issues.some(
+        (i: any) => i.target.issueId === d.issue.target.issueId,
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toContain("Inspect the diff.");
+    fs.unlinkSync(file);
+    const missing = await get(route);
+    expect(missing.issue.title).toBe("Finish build");
+    expect(missing.result).toBeUndefined();
+    expect(missing.resultTraceId).toBeUndefined();
+  });
+  it("includes the reviewer's public findings for the accepted tree and attempt", async () => {
+    const tree = "a".repeat(40),
+      baseTree = "b".repeat(40);
+    const workflowRunId = "current",
+      executionId = "review",
+      summary = "pass with advisory";
+    const issue = seed(dir, {
+      status: "closed",
+      metadata: {
+        workgraph_lifecycle_version: 1,
+        workgraph_phase: "accepted",
+        workgraph_delivery: "manual",
+        workgraph_workflow_run_id: workflowRunId,
+        workgraph_base_tree: baseTree,
+        workgraph_accepted_tree: tree,
+        workgraph_result_tree: tree,
+        workgraph_base_commit: "c".repeat(40),
+        workgraph_last_verdict: summary,
+      },
+    });
+    const note = {
+      severity: "advisory",
+      criterion: "Documentation",
+      note: "Clarify behavior.",
+      evidence: "Current example omits this.",
+      citation: { path: "index.md", line: 22 },
+    };
+    const verdict = {
+      workflowRunId,
+      executionId,
+      tree,
+      summary,
+      findings: [note],
+      reviewerProvenance: "do not display",
+    };
+    const record = (v: object) =>
+      addComment(dir, issue, "workgraph-verdict verdict " + JSON.stringify(v));
+    record(verdict);
+    record({
+      ...verdict,
+      executionId: "other",
+      findings: [{ ...note, note: "unrelated" }],
+    });
+    addComment(
+      dir,
+      issue,
+      "workgraph-proof stamp " +
+        JSON.stringify({
+          workflowRunId,
+          tree,
+          baseTree,
+          check: "passed",
+          verdict: { executionId, summary },
+          gates: { "tree-binding": "pass", check: "pass", review: "pass" },
+        }),
+    );
+    await up();
+    const route = "/projects/demo/issues/" + issue;
+    const d = await get(route);
+    expect(d.review).toContain("index.md:22");
+    expect(d.review).toContain(note.note);
+    expect(d.review).toContain(note.evidence);
+    expect(d.review).not.toMatch(/unrelated|do not display/);
+    record({ ...verdict, tree: baseTree });
+    expect((await get(route)).review).toBe(summary);
+  });
+  it("shows only the latest failed check after the current worker completed", async () => {
+    const issue = seed(dir, {
+      metadata: {
+        workgraph_lifecycle_version: 1,
+        workgraph_phase: "escalated",
+        workgraph_active_execution_id: "exec",
+        workgraph_workflow_run_id: "run",
+      },
+    });
+    const receipt = (workflowRunId: string, tail: string, passed = false) =>
+      addComment(
+        dir,
+        issue,
+        "workgraph-proof receipt " +
+          JSON.stringify({ workflowRunId, passed, log: { tail } }),
+      );
+    receipt("run", "previous attempt");
+    addComment(
+      dir,
+      issue,
+      'workgraph-lease run-completed {"role":"implementer","workflowRunId":"run","executionId":"exec","outcome":"success","evidence":["done"]}',
+    );
+    receipt("other", "other run");
+    const route = "/projects/demo/issues/" + issue;
+    await up();
+    expect((await get(route)).failedCheckOutput).toBeUndefined();
+    receipt("run", "No SDK found.\nsecret=private");
+    expect((await get(route)).failedCheckOutput).toBe(
+      "No SDK found.\nsecret=[redacted]",
+    );
+    receipt("run", "all passed", true);
+    expect((await get(route)).failedCheckOutput).toBeUndefined();
+  });
+  it("refuses mismatched, linked, oversized or private artifacts", async () => {
+    const { route, file, event, record, text } = report();
+    await up();
+    const unavailable = async () =>
+      expect((await get(route)).result).toBeUndefined();
+    fs.writeFileSync(file, "Unrelated output");
+    await unavailable();
+    fs.writeFileSync(file, text);
+    fs.truncateSync(file, 1024 * 1024 + 1);
+    await unavailable();
+    const input = file.replace("_output", "_input");
+    fs.writeFileSync(input, text);
+    fs.unlinkSync(file);
+    fs.symlinkSync(input, file);
+    await unavailable();
+    fs.unlinkSync(file);
+    fs.linkSync(input, file);
+    await unavailable();
+    fs.unlinkSync(file);
+    const other = path.join(tmp.root, path.basename(file));
+    fs.writeFileSync(other, text);
+    record({ ...event, artifacts: [other] });
+    await unavailable();
+    record({ ...event, artifacts: [input] });
+    await unavailable();
+    fs.writeFileSync(file, text);
+    record({ ...event, outcome: "blocked" });
+    await unavailable();
+  });
+  it("leaves reports out of metadata-only projects", async () => {
+    const { route } = report();
+    await up(false, { WORKGRAPHD_METADATA_ONLY: "demo" });
+    const d = await get(route);
+    expect(d.result).toBeUndefined();
+    expect(d.resultTraceId).toBeUndefined();
+  });
+});
 describe("post-merge worktrees", () => {
   async function refresh() {
     const res = await fetch(base + "/pull-requests/refresh", {
