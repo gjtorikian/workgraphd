@@ -115,11 +115,15 @@ export function api(app: Express, v: View, c: Commands) {
         "changes",
         "history",
         "review-targets",
-        ...(v.reviewOnly ? ["review-session"] : []),
+        ...(v.reviewSession ? ["review-session"] : []),
         v.active ? "commands" : "observer",
       ],
-      commands: v.reviewOnly
-        ? ["review", "review-again"]
+      commands: v.reviewSession
+        ? [
+            "review",
+            "review-again",
+            ...(v.reviewSession.allowMerge ? ["merge"] : []),
+          ]
         : v.active
           ? allCommands
           : [],

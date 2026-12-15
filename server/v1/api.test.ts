@@ -547,6 +547,132 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
   15000,
 );
 
+it("limits Rex approval and squash merge to a confirmed, current review with passing checks", async () => {
+  const url = "https://github.com/example/demo/pull/91";
+  const head = "a".repeat(40);
+  const card = (link: string, state = "done") =>
+    seed(dir, {
+      title: "Review",
+      metadata: {
+        pwui_source_url: link,
+        pwui_review_queue: "1",
+        pwui_review_state: state,
+        workgraphd_review_head: head,
+      },
+    });
+  const reviewed = card(url),
+    other = card(url + "1"),
+    running = card(url, "running");
+  const pr = {
+    url,
+    headRefOid: head,
+    state: "OPEN",
+    isDraft: false,
+    reviewDecision: "REVIEW_REQUIRED",
+    mergeStateStatus: "BLOCKED",
+    statusCheckRollup: [
+      {
+        __typename: "CheckRun",
+        name: "types",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+      },
+      { __typename: "StatusContext", state: "SUCCESS" },
+    ],
+  };
+  const file = (name: string) => path.join(tmp.root, name);
+  const write = (fields: object) =>
+    fs.writeFileSync(file("pr.json"), JSON.stringify({ ...pr, ...fields }));
+  fs.writeFileSync(
+    file("gh"),
+    `#!/bin/sh
+cd "${tmp.root}"
+case "$1 $2" in
+  "pr view") cat pr.json ;;
+  "repo view") echo '{"squashMergeAllowed":true,"viewerDefaultMergeMethod":"MERGE"}' ;;
+  "api repos/example/demo/pulls/91/reviews")
+    echo "$*" >> writes
+    cp after.json pr.json
+    echo '{}' ;;
+  "api repos/example/demo/pulls/91/merge")
+    echo "$*" >> writes
+    echo '${JSON.stringify({ ...pr, state: "MERGED", mergedAt: new Date().toISOString() })}' > pr.json
+    echo '{"merged":true}' ;;
+  *) exit 1 ;;
+esac
+`,
+  );
+  await up(true, {
+    WORKGRAPHD_REVIEW_URL: url,
+    WORKGRAPHD_REVIEW_HEAD: head,
+    WORKGRAPHD_REVIEW_MERGE: "1",
+    WORKGRAPH_STORE: "repo",
+  });
+  expect((await get("/meta")).commands).toEqual([
+    "review",
+    "review-again",
+    "merge",
+  ]);
+  const issue = async (id: string) =>
+    (await get("/projects/demo/issues/" + id)).issue;
+  const { actions, target } = await issue(reviewed);
+  expect(actions).toContain("merge");
+  const merge = { kind: "merge", target, headSha: head, confirmed: true };
+  const send = (fields = {}) =>
+    post({ hostId, commandId: randomUUID(), action: { ...merge, ...fields } });
+  expect((await send({ confirmed: false })).status).toBe(400);
+  expect((await send({ headSha: "b".repeat(40) })).status).toBe(403);
+  expect(
+    (await send({ target: { ...target, version: "changed" } })).status,
+  ).toBe(409);
+  for (const id of [other, running]) {
+    const invalid = await issue(id);
+    expect(invalid.actions).not.toContain("merge");
+    expect((await send({ target: invalid.target })).status).toBe(409);
+  }
+  for (const invalid of [
+    { headRefOid: "b".repeat(40) },
+    { isDraft: true },
+    { statusCheckRollup: [] },
+    {
+      statusCheckRollup: [
+        { ...pr.statusCheckRollup[0], conclusion: "FAILURE" },
+      ],
+    },
+    { statusCheckRollup: [{ __typename: "StatusContext", state: "PENDING" }] },
+  ]) {
+    write(invalid);
+    const refusal = await send();
+    expect(refusal.body.receipt.state, JSON.stringify(refusal.body)).toBe(
+      "rejected",
+    );
+  }
+  expect(fs.existsSync(file("writes"))).toBe(false);
+  write({});
+  fs.writeFileSync(
+    file("after.json"),
+    JSON.stringify({ ...pr, headRefOid: "b".repeat(40) }),
+  );
+  const changed = await send();
+  expect(changed.body.receipt.state).toBe("partial");
+  expect(changed.body.message).toContain("Approved on GitHub");
+  const writes = () =>
+    fs.readFileSync(file("writes"), "utf8").trim().split("\n");
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0]).toContain("event=APPROVE -f commit_id=" + head);
+  write({ reviewDecision: "APPROVED", mergeStateStatus: "CLEAN" });
+  const request = { hostId, commandId: randomUUID(), action: merge };
+  const done = await post(request);
+  expect(done.body.summary, JSON.stringify(done.body)).toBe("merged");
+  expect(await post(request)).toEqual(done);
+  expect(writes()).toHaveLength(2);
+  expect(writes()[1]).toContain(
+    "--method PUT -f sha=" + head + " -f merge_method=squash",
+  );
+  expect((await issue(reviewed)).actions).toEqual([]);
+  expect((await issue(reviewed)).pullRequest.state).toBe("MERGED");
+}, 15000);
+
 it("keeps each public block once and respects project metadata-only history", () => {
   const j = new Journal(":memory:", () => {}, new Set(["limited"])),
     o = new Observer(j);

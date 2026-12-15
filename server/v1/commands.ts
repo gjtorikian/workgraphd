@@ -92,18 +92,17 @@ export class Commands {
       throw new HttpError(400, "Invalid command. Check the v1 schema.");
     const { hostId, commandId, action: a } = input as Command;
     if (hostId !== this.view.hostId) conflict("Wrong host");
-    const pin = this.view.reviewOnly;
+    const pin = this.view.reviewSession;
     if (
       pin &&
-      ((a.kind !== "review" &&
-        !(a.kind === "review-again" && a.instructions?.trim())) ||
-        a.url !== pin.url ||
-        a.headSha !== pin.headSha)
+      (a.headSha !== pin.headSha ||
+        (a.kind === "merge"
+          ? !pin.allowMerge
+          : a.url !== pin.url ||
+            (a.kind !== "review" &&
+              !(a.kind === "review-again" && a.instructions?.trim()))))
     )
-      throw new HttpError(
-        403,
-        "This host only reviews the selected PR revision",
-      );
+      throw new HttpError(403, "Operation unavailable for this PR session");
     const digest = hash(input),
       j = this.view.journal;
     const previous = j.receipt(commandId);
@@ -131,8 +130,8 @@ export class Commands {
       try {
         if (j.unknown().some((u) => u.scope === scope))
           conflict("Inspect unresolved command");
-        await this.perform(a, p, receipt, () => {
-          external = true;
+        await this.perform(a, p, receipt, (pending = true) => {
+          external = pending;
         });
         if (receipt.state === "pending") receipt.state = "applied";
         if (receipt.summary === "Accepted")
@@ -159,7 +158,9 @@ export class Commands {
           : receipt.results.length || message.includes("saved in Activity")
             ? "partial"
             : "rejected";
-        receipt.summary = message;
+        receipt.summary = receipt.results.some((r) => r.outcome === "approved")
+          ? "Approved on GitHub. " + message
+          : message;
         j.finish(
           receipt,
           status,
@@ -203,7 +204,7 @@ export class Commands {
     a: Action,
     p: string,
     r: Receipt,
-    external: () => void,
+    external: (pending?: boolean) => void,
   ) {
     const v = this.view,
       entry = v.entry(p),
@@ -436,13 +437,30 @@ export class Commands {
         const url = issuePullRequest(issue)?.url;
         if (
           !url ||
+          (v.reviewSession && url !== v.reviewSession.url) ||
           issue.metadata.workgraphd_review_head !== a.headSha ||
           (await headFor(cwd, url)) !== a.headSha
         )
           conflict("Review a current PR head before merging");
         guard();
-        external();
-        const outcome = await mergeGithubPullRequest(cwd, url, a.headSha);
+        if (!v.reviewSession) external();
+        const outcome = await mergeGithubPullRequest(
+          cwd,
+          url,
+          a.headSha,
+          v.reviewSession
+            ? {
+                beforeWrite: () => {
+                  guard();
+                  external();
+                },
+                onApproved: () => {
+                  result("approved", id);
+                  external(false);
+                },
+              }
+            : undefined,
+        );
         const status = await fetchGithubPullRequest(cwd, url);
         await v.cache.save([status]);
         v.store.pullRequestsChanged(p);
@@ -459,7 +477,7 @@ export class Commands {
             }),
           uiActor(),
         );
-        if (outcome.approved) result("approved", id);
+        if (outcome.approved && !v.reviewSession) result("approved", id);
         result(state, id);
         return;
       }

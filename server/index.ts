@@ -58,26 +58,36 @@ const active = process.env.WORKGRAPHD_MODE === "active";
 const legacy = active && process.argv.includes("--legacy");
 const reviewUrl = process.env.WORKGRAPHD_REVIEW_URL;
 const reviewHead = process.env.WORKGRAPHD_REVIEW_HEAD;
-const reviewOnly =
-  reviewUrl && reviewHead ? { url: reviewUrl, headSha: reviewHead } : undefined;
+const reviewSession =
+  reviewUrl && reviewHead
+    ? {
+        url: reviewUrl,
+        headSha: reviewHead,
+        allowMerge: process.env.WORKGRAPHD_REVIEW_MERGE === "1",
+      }
+    : undefined;
 const PORT = Number(process.env.WORKGRAPHD_PORT || (active ? 4517 : 4520));
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535)
   throw Error("Invalid port");
 const identity = profile(PORT);
 const data = validate(undefined, active);
-if (reviewUrl !== undefined || reviewHead !== undefined) {
+if (
+  reviewUrl !== undefined ||
+  reviewHead !== undefined ||
+  process.env.WORKGRAPHD_REVIEW_MERGE === "1"
+) {
   if (
-    !reviewOnly ||
+    !reviewSession ||
     !active ||
     legacy ||
     data.projects.length !== 1 ||
-    parsePullRequestUrl(reviewOnly.url)?.url !== reviewOnly.url ||
-    !/^[a-f0-9]{40}$/.test(reviewOnly.headSha) ||
+    parsePullRequestUrl(reviewSession.url)?.url !== reviewSession.url ||
+    !/^[a-f0-9]{40}$/.test(reviewSession.headSha) ||
     process.env.WORKGRAPH_STORE !== "repo"
   )
     throw Error("Expected one isolated review with an exact URL and revision");
 }
-if (active && (PORT !== 4517 || reviewOnly)) {
+if (active && (PORT !== 4517 || reviewSession)) {
   const sandbox = process.env.WORKGRAPHD_SANDBOX;
   if (
     !sandbox ||
@@ -309,7 +319,7 @@ const view = new View(
   runsApi.status,
   pullRequests,
   journal,
-  reviewOnly,
+  reviewSession,
 );
 const commands = new Commands(view, {
   runs: runsApi,
@@ -376,7 +386,7 @@ async function main(): Promise<void> {
     throw Error("Registry changed during startup");
   view.init();
   identity.bind();
-  if (active && !reviewOnly) {
+  if (active && !reviewSession) {
     // A review that was queued or running when the last server stopped is not
     // running now. With automatic review on, its card goes back to never
     // reviewed and is picked up again below; otherwise the card says the
@@ -394,7 +404,7 @@ async function main(): Promise<void> {
     automating = true;
   }
   store.start();
-  if (active && !reviewOnly) {
+  if (active && !reviewSession) {
     autoRun.start();
     autoReview.start();
     pullRequestPoller.start();

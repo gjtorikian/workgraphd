@@ -164,7 +164,11 @@ export class View {
     readonly status: (id: string) => RunStatus,
     readonly cache: PullRequestCache,
     readonly journal: Journal,
-    readonly reviewOnly?: { url: string; headSha: string },
+    readonly reviewSession?: {
+      url: string;
+      headSha: string;
+      allowMerge: boolean;
+    },
   ) {}
   init() {
     for (const entry of this.registry.list()) {
@@ -274,7 +278,7 @@ export class View {
           attentionId: uid,
           summary: clean(
             (outdated ? "Review outdated. " : "") +
-              (this.reviewOnly && kind === "review-ready"
+              (this.reviewSession && kind === "review-ready"
                 ? "Type a suggestion to ask Pi about these findings."
                 : decision?.question || nextStep(i, time)),
             20000,
@@ -333,10 +337,14 @@ export class View {
         this.active && !stale
           ? actions(i, plan).filter(
               (action) =>
-                !this.reviewOnly ||
-                ((action === "review" || action === "review-again") &&
+                !this.reviewSession ||
+                ((action === "review" ||
+                  (action === "review-again" && !reviewInFlight(i)) ||
+                  (action === "merge" &&
+                    this.reviewSession.allowMerge &&
+                    pullRequest?.headSha === this.reviewSession.headSha)) &&
                   !outdated &&
-                  ref?.url === this.reviewOnly.url),
+                  ref?.url === this.reviewSession.url),
             )
           : [],
       attention,

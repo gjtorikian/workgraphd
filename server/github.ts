@@ -523,6 +523,81 @@ function mergeMethodOf(row: Record<string, unknown> | undefined) {
   return null;
 }
 
+// Read the head and its checks together. The isolated review session never
+// queues a future merge or changes merge method to get past a repository rule.
+async function checkedHead(
+  cwd: string,
+  url: string,
+  sha: string,
+  beforeApproval: boolean,
+) {
+  let pr;
+  try {
+    const raw = await ghRunner(cwd, [
+      "pr",
+      "view",
+      url,
+      "--json",
+      "url,state,isDraft,headRefOid,reviewDecision,mergeStateStatus,statusCheckRollup",
+    ]);
+    pr = parseGhRows(raw, "pr view")[0];
+  } catch (e) {
+    throw new HttpError(502, "Could not verify GitHub checks: " + ghRefusal(e));
+  }
+  if (
+    pr?.url !== url ||
+    pr.headRefOid !== sha ||
+    pr.state !== "OPEN" ||
+    pr.isDraft !== false
+  )
+    throw new HttpError(
+      409,
+      "The reviewed commit must still be on an open, ready PR. Review it again.",
+    );
+  const checks = pr.statusCheckRollup;
+  if (!Array.isArray(checks) || !checks.length)
+    throw new HttpError(
+      409,
+      "No GitHub checks to verify. Check the PR on GitHub.",
+    );
+  for (const check of checks) {
+    if (isRecord(check)) {
+      if (
+        check.__typename === "CheckRun" &&
+        check.status === "COMPLETED" &&
+        check.conclusion === "SUCCESS"
+      )
+        continue;
+      if (check.__typename === "StatusContext" && check.state === "SUCCESS")
+        continue;
+      throw new HttpError(
+        409,
+        "Check not passing: " +
+          (text(check.name) || text(check.context) || "unknown") +
+          " (" +
+          (text(check.conclusion) ||
+            text(check.status) ||
+            text(check.state) ||
+            "unknown") +
+          ").",
+      );
+    }
+    throw new HttpError(409, "Could not verify all GitHub checks.");
+  }
+  const needsApproval = pr.reviewDecision === "REVIEW_REQUIRED";
+  if (
+    pr.reviewDecision === "CHANGES_REQUESTED" ||
+    (!beforeApproval && needsApproval) ||
+    (pr.mergeStateStatus !== "CLEAN" &&
+      !(beforeApproval && needsApproval && pr.mergeStateStatus === "BLOCKED"))
+  )
+    throw new HttpError(
+      409,
+      "GitHub is blocking this merge. Check reviews and branch rules on the PR.",
+    );
+  return pr;
+}
+
 /**
  * Approve one pull request and merge it, as the person whose `gh` this is.
  *
@@ -535,23 +610,29 @@ export async function mergeGithubPullRequest(
   cwd: string,
   url: string,
   expectedHead?: string,
+  squash?: { beforeWrite: () => void; onApproved: () => void },
 ): Promise<MergeOutcome> {
   const ref = parsePullRequestUrl(url);
   if (!ref) throw new HttpError(400, "Invalid GitHub PR URL");
+  if (squash && !expectedHead)
+    throw new HttpError(400, "Missing reviewed commit");
+  const api = "repos/" + ref.repository + "/pulls/" + ref.url.split("/").at(-1);
 
   let pr: Record<string, unknown> | undefined;
   let repo: Record<string, unknown> | undefined;
   try {
-    const [prOut, repoOut] = await Promise.all([
-      ghRunner(cwd, [
-        "pr",
-        "view",
-        ref.url,
-        "--json",
-        expectedHead
-          ? "state,isDraft,reviewDecision,headRefOid"
-          : "state,isDraft,reviewDecision",
-      ]),
+    const [pull, repoOut] = await Promise.all([
+      squash
+        ? checkedHead(cwd, ref.url, expectedHead!, true)
+        : ghRunner(cwd, [
+            "pr",
+            "view",
+            ref.url,
+            "--json",
+            expectedHead
+              ? "state,isDraft,reviewDecision,headRefOid"
+              : "state,isDraft,reviewDecision",
+          ]).then((raw) => parseGhRows(raw, "pr view")[0]),
       ghRunner(cwd, [
         "repo",
         "view",
@@ -560,9 +641,10 @@ export async function mergeGithubPullRequest(
         "viewerDefaultMergeMethod,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
       ]),
     ]);
-    pr = parseGhRows(prOut, "pr view")[0];
+    pr = pull;
     repo = parseGhRows(repoOut, "repo view")[0];
   } catch (e) {
+    if (e instanceof HttpError) throw e;
     throw new HttpError(
       502,
       `GitHub did not answer about ${ref.label}: ${ghRefusal(e)}`,
@@ -580,7 +662,9 @@ export async function mergeGithubPullRequest(
     );
   if (expectedHead && pr?.headRefOid !== expectedHead)
     throw new HttpError(409, "Pull request changed");
-  const method = mergeMethodOf(repo);
+  if (squash && repo?.squashMergeAllowed !== true)
+    throw new HttpError(409, "This repository does not allow squash merges.");
+  const method = squash ? "squash" : mergeMethodOf(repo);
   if (!method)
     throw new HttpError(
       502,
@@ -590,17 +674,16 @@ export async function mergeGithubPullRequest(
   // A second approval adds nothing, so one that is there is enough.
   let approved = false;
   if (pr?.reviewDecision !== "APPROVED") {
+    squash?.beforeWrite();
     try {
       await ghRunner(
         cwd,
         expectedHead
           ? [
               "api",
-              "repos/" +
-                ref.repository +
-                "/pulls/" +
-                ref.url.split("/").at(-1) +
-                "/reviews",
+              api + "/reviews",
+              "--hostname",
+              "github.com",
               "-f",
               "event=APPROVE",
               "-f",
@@ -616,16 +699,35 @@ export async function mergeGithubPullRequest(
           `GitHub did not take the approval of ${ref.label}: ${ghRefusal(e)}`,
         );
     }
+    if (approved) squash?.onApproved();
+    if (squash) await checkedHead(cwd, ref.url, expectedHead!, false);
   }
 
+  squash?.beforeWrite();
   try {
-    await ghRunner(cwd, [
-      "pr",
-      "merge",
-      ref.url,
-      `--${method}`,
-      ...(expectedHead ? ["--match-head-commit", expectedHead] : []),
-    ]);
+    if (squash) {
+      const result = await ghRunner(cwd, [
+        "api",
+        api + "/merge",
+        "--hostname",
+        "github.com",
+        "--method",
+        "PUT",
+        "-f",
+        "sha=" + expectedHead,
+        "-f",
+        "merge_method=squash",
+      ]);
+      if (JSON.parse(result)?.merged !== true)
+        throw Error("Merge was not confirmed");
+    } else
+      await ghRunner(cwd, [
+        "pr",
+        "merge",
+        ref.url,
+        `--${method}`,
+        ...(expectedHead ? ["--match-head-commit", expectedHead] : []),
+      ]);
   } catch (e) {
     throw new HttpError(
       502,

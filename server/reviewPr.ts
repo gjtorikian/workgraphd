@@ -80,7 +80,7 @@ function rexMonitor(label: string, client: string, profile: string) {
   console.log(
     "Join " +
       label +
-      " in Rex. Type a suggestion below the findings and press Return to send it to Pi. Tab opens run history.",
+      " in Rex. Type a question for Pi or /merge to open a confirmation for GitHub.",
   );
   return () => {
     try {
@@ -152,6 +152,7 @@ export async function reviewPr(args: string[]) {
       WORKGRAPHD_SANDBOX: root,
       WORKGRAPHD_REVIEW_URL: url,
       WORKGRAPHD_REVIEW_HEAD: pr.headRefOid,
+      WORKGRAPHD_REVIEW_MERGE: option === "--rex" ? "1" : "0",
       WORKGRAPHD_METADATA_ONLY: "",
       WORKGRAPHD_PORT: await freePort(),
       GIT_TERMINAL_PROMPT: "0",
@@ -255,9 +256,12 @@ export async function reviewPr(args: string[]) {
     const meta = work("doctor");
     if (
       !meta.capabilities?.includes("review-session") ||
-      meta.commands?.join(",") !== "review,review-again"
+      meta.commands?.join(",") !==
+        (option === "--rex"
+          ? "review,review-again,merge"
+          : "review,review-again")
     )
-      throw Error("Expected a review-only host");
+      throw Error("Expected a host restricted to the selected PR");
     if (option === "--rex")
       closeMonitor = rexMonitor(
         "Review " +
