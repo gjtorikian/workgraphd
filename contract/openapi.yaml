@@ -584,6 +584,17 @@ components:
         projects: { type: array, items: { $ref: '#/components/schemas/Project' } }
         issues: { type: array, items: { $ref: '#/components/schemas/Issue' } }
         notices: { type: array, items: { $ref: '#/components/schemas/Notice' } }
+        taskCapacity:
+          type: object
+          required: [maximum, running, budgetPercent, resumePercent]
+          properties:
+            maximum: { type: integer, minimum: 1 }
+            running: { type: integer, minimum: 0 }
+            budgetPercent: { type: number }
+            resumePercent: { type: number }
+            cpuPercent: { type: number }
+            memoryPercent: { type: number }
+            pausedFor: { type: array, items: { enum: [cpu, memory] } }
     Notice:
       type: object
       required: [noticeId, kind, summary]
@@ -647,6 +658,12 @@ components:
             state: { enum: [queued, working, decision, verified, delivered, failed, halted, interrupted] }
             paths: { $ref: '#/components/schemas/Paths' }
             after: { $ref: '#/components/schemas/Prerequisites' }
+            batchId: { type: string, format: uuid }
+            waitingFor: { type: array, items: { type: string } }
+            queuePosition: { type: integer, minimum: 1 }
+            runningTasks: { type: array, items: { type: string } }
+            queueLimit: { type: integer, minimum: 1 }
+            queueReason: { type: string }
             reviewContext:
               type: object
               description: Local commit available to the named checkout review tools, independent of the pinned PR diff.
@@ -791,6 +808,7 @@ components:
             - { $ref: '#/components/schemas/Create' }
             - { $ref: '#/components/schemas/Import' }
             - { $ref: '#/components/schemas/Review' }
+            - { $ref: '#/components/schemas/ReviewBatch' }
             - { $ref: '#/components/schemas/Answer' }
             - { $ref: '#/components/schemas/FollowUp' }
             - { $ref: '#/components/schemas/IssueControl' }
@@ -833,7 +851,7 @@ components:
         hostId: { $ref: '#/components/schemas/Id' }
         via:
           const: slack
-          description: One pinned GitHub review resolved from a Slack message. Preview metadata only.
+          description: One private review or batch of pinned PRs from one Slack message. Preview metadata only.
         choices:
           type: array
           items:
@@ -846,6 +864,7 @@ components:
                 oneOf:
                   - { $ref: '#/components/schemas/Run' }
                   - { $ref: '#/components/schemas/Review' }
+                  - { $ref: '#/components/schemas/ReviewBatch' }
     Run:
       type: object
       additionalProperties: false
@@ -934,6 +953,32 @@ components:
           maxItems: 100
           items: { type: string, format: uri, pattern: '^https://' }
         instructions: { $ref: '#/components/schemas/Text' }
+    ReviewBatch:
+      type: object
+      additionalProperties: false
+      required: [kind, description, items]
+      description: A single private review batch. Each PR has its own task, head, dependency and timeout. Revalidated together before dispatch.
+      properties:
+        kind: { const: review-batch }
+        description: { $ref: '#/components/schemas/Text' }
+        items:
+          type: array
+          minItems: 2
+          maxItems: 20
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [url, headSha, title]
+            properties:
+              url: { $ref: '#/components/schemas/PullUrl' }
+              headSha: { $ref: '#/components/schemas/Sha' }
+              title: { type: string, maxLength: 180 }
+              after:
+                allOf: [{ $ref: '#/components/schemas/PullUrl' }]
+                description: Another PR in this batch that must complete first.
+              workspaceVersion: { $ref: '#/components/schemas/Id' }
+              subscription: { $ref: '#/components/schemas/Id' }
     Review:
       type: object
       additionalProperties: false

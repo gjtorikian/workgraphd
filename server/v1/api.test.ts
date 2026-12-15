@@ -2536,6 +2536,293 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     expect(failed.issue.actions).toContain("resume");
   });
   const reviewUrl = "https://github.com/example/platform/pull/17";
+  it("gives scratch tasks their own limit, serves the oldest pending request and releases capacity after halt", async () => {
+    mockPi();
+    await up(true, { WORKGRAPHD_SCRATCH_CONCURRENCY: "2" });
+    const run = async (description: string) => {
+      const action = (await preview({ description, scratch: true })).choices[0]
+        .action;
+      return (await submit(action)).body.results[0].issueId;
+    };
+    const old = await run("first");
+    const prior = await waitFor(old, "delivered");
+    const first = await run("wait"),
+      second = await run("wait");
+    const one = await waitFor(first, "working");
+    await waitFor(second, "working");
+    const readOnly = (
+      await preview({
+        description: "Draft notes",
+        scratch: true,
+        readOnly: true,
+      })
+    ).choices[0].action;
+    expect(readOnly.mode).toBe("inspect");
+    const read = (await submit(readOnly)).body.results[0].issueId;
+    const blocked = (await waitFor(read, "queued")).issue;
+    expect(blocked.task).toMatchObject({
+      queueLimit: 2,
+      queuePosition: 1,
+      runningTasks: [first, second],
+    });
+    expect(
+      (await submit({ kind: "halt", target: blocked.target })).status,
+    ).toBe(200);
+    const third = await run("wait");
+    expect((await waitFor(third, "queued")).issue.task).toMatchObject({
+      queuePosition: 1,
+      queueLimit: 2,
+      runningTasks: [first, second],
+    });
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: prior.issue.target,
+          instructions: "wait",
+        })
+      ).status,
+    ).toBe(200);
+    expect((await waitFor(old, "queued")).issue.task.queuePosition).toBe(2);
+    expect(
+      (await submit({ kind: "halt", target: one.issue.target })).status,
+    ).toBe(200);
+    await waitFor(third, "working");
+    expect((await waitFor(old, "queued")).issue.task.queuePosition).toBe(1);
+    await stop();
+    await up(true, { WORKGRAPHD_SCRATCH_CONCURRENCY: "1" });
+    await waitFor(second, "interrupted");
+    await waitFor(third, "interrupted");
+    await waitFor(old, "working");
+  }, 15000);
+  it("pauses new work under memory pressure and starts it without another command once memory is available", async () => {
+    mockPi();
+    const busy = path.join(tmp.root, "busy");
+    fs.writeFileSync(busy, "");
+    await up(true);
+    const action = (await preview({ description: "wait", scratch: true }))
+      .choices[0].action;
+    const id = (await submit(action)).body.results[0].issueId;
+    await vi.waitFor(
+      async () => {
+        const snapshot = await get("/work");
+        expect(snapshot.taskCapacity).toMatchObject({
+          maximum: 11,
+          running: 0,
+          pausedFor: ["memory"],
+        });
+        expect(
+          snapshot.issues.find((i: any) => i.target.issueId === id).task
+            .queueReason,
+        ).toContain("memory");
+      },
+      { timeout: 3000 },
+    );
+    fs.unlinkSync(busy);
+    await vi.waitFor(
+      async () => {
+        expect((await get("/work")).taskCapacity.running).toBe(1);
+      },
+      { timeout: 5500, interval: 100 },
+    );
+    await waitFor(id, "working");
+  }, 10000);
+  function batchFixture() {
+    const numbers = [17, 18, 19, 20];
+    const urls = numbers.map(
+      (n) => "https://github.com/example/platform/pull/" + n,
+    );
+    const file = (name: string) => path.join(tmp.root, name);
+    const setHead = (n: number, head: string) =>
+      fs.writeFileSync(file("head" + n), head.repeat(40));
+    for (const n of numbers) setHead(n, "b");
+    fs.writeFileSync(
+      file("gh"),
+      [
+        "#!/bin/sh",
+        "set -eu",
+        "root='" + tmp.root + "'",
+        'n=$(basename "$3")',
+        'case "$1 $2" in',
+        ' "pr view")',
+        ' head=$(cat "$root/head$n")',
+        ' base=main; if [ "$n" = 18 ]; then base=topic17; fi',
+        ' printf \'{"url":"%s","state":"OPEN","headRefOid":"%s","title":"Title %s","body":"secret-PR-body","baseRefName":"%s","headRefName":"topic%s","headRepositoryOwner":{"login":"example"},"headRepository":{"name":"platform"}}\\n\' "$3" "$head" "$n" "$base" "$n" ;;',
+        ' "pr diff") echo "patch-$n" ;;',
+        ' *) touch "$root/unexpected-write"; exit 1 ;;',
+        "esac",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      file("pi"),
+      [
+        "#!/bin/sh",
+        "set -eu",
+        "root='" + tmp.root + "'",
+        'echo "$*" | grep -q -- --no-tools',
+        'echo "$*" | grep -q -- --no-mcp',
+        "input=$(cat)",
+        'n=$(echo "$input" | sed -nE \'s/.*"request":"Review https:\\/\\/github.com\\/example\\/platform\\/pull\\/([0-9]+)".*/\\1/p\')',
+        'test -n "$n"',
+        'printf "%s\\n" "$input" >> "$root/input$n"',
+        'while [ -e "$root/hold$n" ]; do sleep 0.04; done',
+        'echo \'{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Private report \'"$n"\'"}]}}\'',
+      ].join("\n"),
+    );
+    return {
+      urls,
+      file,
+      setHead,
+      description: "Review these PRs for regressions\n" + urls.join("\n"),
+    };
+  }
+
+  it("previews pinned reviews and runs independent tasks with a bounded pool and a stacked dependency", async () => {
+    const { urls, file, description, setHead } = batchFixture();
+    fs.writeFileSync(file("hold17"), "");
+    fs.writeFileSync(file("hold19"), "");
+    await up(true, { WORKGRAPHD_REVIEW_CONCURRENCY: "2" });
+    const plan = await preview({ description });
+    expect(plan.choices).toHaveLength(1);
+    const { action } = plan.choices[0];
+    expect(action.kind).toBe("review-batch");
+    expect(action.items.map((i: any) => i.url)).toEqual(urls);
+    expect(action.items[1].after).toBe(urls[0]);
+    expect(JSON.stringify(plan)).not.toContain("secret-PR-body");
+    expect(plan.choices[0].location).toContain("1 dependency");
+    setHead(20, "c");
+    expect((await submit(action)).status).toBe(409);
+    expect((await get("/work")).issues.filter((i: any) => i.task)).toEqual([]);
+    setHead(20, "b");
+    const forged = structuredClone(action);
+    delete forged.items[1].after;
+    expect((await submit(forged)).status).toBe(409);
+    const key = randomUUID();
+    const result = await submit(action, key);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(await submit(action, key)).toEqual(result);
+    expect(result.body.results.map((i: any) => i.sourceRef)).toEqual(urls);
+    const [first, second, third, fourth] = result.body.results.map(
+      (r: any) => r.issueId,
+    );
+    await waitFor(first, "working");
+    await waitFor(third, "working");
+    const child = await waitFor(second, "queued");
+    expect(child.issue.task).toMatchObject({
+      batchId: key,
+      waitingFor: [urls[0]],
+      after: [first],
+    });
+    expect((await waitFor(fourth, "queued")).issue.task).toMatchObject({
+      queuePosition: 1,
+      queueLimit: 2,
+      runningTasks: [urls[0], urls[2]],
+    });
+    expect((await submit(action)).status).toBe(409);
+    expect((await get("/work")).issues.filter((i: any) => i.task)).toHaveLength(
+      4,
+    );
+    fs.unlinkSync(file("hold19"));
+    await waitFor(fourth, "delivered");
+    await waitFor(second, "queued");
+    fs.unlinkSync(file("hold17"));
+    const done = await waitFor(second, "delivered");
+    expect(done.issue.pullRequest.url).toBe(urls[1]);
+    expect(done.result).toBe("Private report 18");
+    const input = fs.readFileSync(file("input18"), "utf8");
+    expect(input).toContain("patch-18");
+    expect(input).not.toContain(urls[0]);
+    expect(input).not.toContain(urls[2]);
+    expect(input).toContain("for regressions");
+    expect(input).not.toMatch(/patch-17|Private report 17|secret-PR-body/);
+    expect(fs.existsSync(file("unexpected-write"))).toBe(false);
+    const snapshot = await get("/work");
+    check("Snapshot", snapshot);
+    expect(snapshot.projects).toHaveLength(1);
+  }, 20000);
+
+  it("rechecks queued heads, keeps prior findings pinned for questions, and isolates a fresh attempt", async () => {
+    const { urls, file, description, setHead } = batchFixture();
+    fs.writeFileSync(file("hold17"), "");
+    await up(true, { WORKGRAPHD_REVIEW_CONCURRENCY: "1" });
+    const plan = await preview({ description });
+    const result = await submit(plan.choices[0].action);
+    const [first, second] = result.body.results.map((r: any) => r.issueId);
+    await waitFor(first, "working");
+    setHead(18, "c");
+    fs.unlinkSync(file("hold17"));
+    const failed = await waitFor(second, "failed");
+    expect(failed.issue.attention.summary).toContain("re-review now");
+    expect(failed.issue.attention.summary).toContain("bbbbbbbb");
+    expect(failed.issue.actions).not.toContain("resume");
+    expect(failed.issue.actions).toContain("review-again");
+    for (const action of [
+      { kind: "resume" },
+      { kind: "follow-up", instructions: "What was the verdict?" },
+    ]) {
+      const blocked = await submit({ ...action, target: failed.issue.target });
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.message).toContain("Review latest commit");
+    }
+    expect(fs.existsSync(file("input18"))).toBe(false);
+    const moved = await submit({
+      kind: "follow-up",
+      target: failed.issue.target,
+      instructions: "bbbbbbb is the last commit, please re-review",
+    });
+    expect(moved.status).toBe(409);
+    expect(moved.body.message).toContain("no longer the PR head");
+    const rereview = await submit({
+      kind: "follow-up",
+      target: failed.issue.target,
+      instructions: "ccccccc is the last commit, please re-review",
+    });
+    expect(rereview.status).toBe(200);
+    const fresh = await waitFor(second, "delivered");
+    expect(fresh.issue.pullRequest.headSha).toBe("c".repeat(40));
+    expect(fresh.turns.map((t: any) => t.headSha)).toEqual([
+      "b".repeat(40),
+      "c".repeat(40),
+    ]);
+    setHead(18, "d");
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: fresh.issue.target,
+          instructions: "Can you explain the earlier findings?",
+        })
+      ).status,
+    ).toBe(200);
+    const answer = await waitFor(second, "delivered");
+    expect(answer.issue.pullRequest.headSha).toBe("c".repeat(40));
+    const followInput = fs.readFileSync(file("input18"), "utf8");
+    expect(followInput).toContain("Private report 18");
+    expect(followInput).not.toContain("d".repeat(40));
+    const again = {
+      kind: "review-again",
+      projectId: "tasks",
+      target: answer.issue.target,
+      url: urls[1],
+      headSha: "d".repeat(40),
+    };
+    expect((await submit({ ...again, headSha: "c".repeat(40) })).status).toBe(
+      409,
+    );
+    expect((await submit({ ...again, url: urls[0] })).status).toBe(409);
+    expect((await submit(again)).status).toBe(200);
+    const latest = await waitFor(second, "delivered");
+    expect(latest.issue.pullRequest.headSha).toBe("d".repeat(40));
+    expect(latest.executions).toHaveLength(4);
+    const input = fs
+      .readFileSync(file("input18"), "utf8")
+      .trim()
+      .split("\n")
+      .at(-1);
+    expect(input).toContain("d".repeat(40));
+    expect(input).not.toContain("Private report 18");
+  }, 20000);
+
   function namedReviewFixture(onDiff = ":") {
     const checkout = tmp.repo("platform");
     const git = committed(checkout);
@@ -2724,6 +3011,22 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     expect(listIssues(dir)).toHaveLength(before + 1);
   });
 
+  it("previews only the distinct visible PRs from a Slack message without disclosing the message", async () => {
+    const { urls } = batchFixture();
+    const { description, messages, respond } = mockSlackMcp();
+    respond({
+      messages: messages + " <" + urls[1] + "|" + urls[2] + "> " + urls[0],
+    });
+    await up(true);
+    const previewed = await preview({ description });
+    expect(previewed.via).toBe("slack");
+    const action = previewed.choices[0].action;
+    expect(action.kind).toBe("review-batch");
+    expect(action.items.map((i: any) => i.url)).toEqual(urls.slice(0, 2));
+    expect(action.description).toBe("review " + urls.slice(0, 2).join("\n"));
+    expect(JSON.stringify(previewed)).not.toContain("private-message-sentinel");
+    expect((await get("/work")).issues.some((i: any) => i.task)).toBe(false);
+  });
   it("previews Slack links through Pi alone and submits only the pinned GitHub review", async () => {
     const { add } = namedReviewFixture();
     const { description, messages, respond, calls } = mockSlackMcp();
@@ -2761,7 +3064,10 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     );
     expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
     for (const [fields, error] of [
-      [{ messages: messages + "\n> " + reviewUrl + "1" }, "Multiple PRs"],
+      [
+        { messages: messages + "\n> " + reviewUrl + "1" },
+        "Cannot verify one open PR",
+      ],
       [{ isError: true }, "could not read"],
       [{ login: true }, "pi mcp login slack"],
       [{ exposure: "hidden" }, "Enable slack_read_thread"],
@@ -2843,7 +3149,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
       paths: [checkout],
       reviewContext: { kind: "local", commit: git("rev-parse", "HEAD") },
     });
-    expect(detail.issue.actions).toEqual(["follow-up", "close"]);
+    expect(detail.issue.actions).toEqual([
+      "follow-up",
+      "close",
+      "review-again",
+    ]);
     expect((await get("/work")).projects.map((p: any) => p.projectId)).toEqual(
       before.projects.map((p: any) => p.projectId),
     );

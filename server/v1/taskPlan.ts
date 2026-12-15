@@ -233,10 +233,22 @@ export function bind(registry: Registry, req: PlanRequest): RunAction {
 // Project subscriptions take precedence in View.targets. For other reviews,
 // resolve only explicit aliases by exact owner/repo. Never infer from a name,
 // search roots, the contributor's fork or the text of the patch.
-export function reviewPlan(registry: Registry, url: string) {
+export function reviewPlan(
+  registry: Registry,
+  url: string,
+  subscription?: string,
+) {
   const ref = parsePullRequestUrl(url);
   if (!ref) throw new HttpError(400, "Expected a GitHub PR URL.");
-  const match = namedReviewWorkspace(ref.repository);
+  const match = subscription
+    ? registry.list().find((p) => p.id === subscription)
+    : namedReviewWorkspace(ref.repository);
+  if (
+    subscription &&
+    (!match ||
+      repository(match.path)?.toLowerCase() !== ref.repository.toLowerCase())
+  )
+    throw new HttpError(409, "Review checkout changed. Preview again.");
   return bind(registry, {
     description: "Review " + url,
     paths: match ? [match.path] : [],

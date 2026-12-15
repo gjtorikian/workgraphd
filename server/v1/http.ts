@@ -4,7 +4,8 @@ import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
 import { planTasks, TASKS, type PlanRequest } from "./taskPlan.ts";
-import { resolveSlackReview, slackReviewRequest } from "./slackReview.ts";
+import { batchLinks, batchChoice, planReviews } from "./reviewBatch.ts";
+import { resolveSlackReviews, slackReviewRequest } from "./slackReview.ts";
 import { parseSlackUrl } from "../slack.ts";
 import { namedWorkspaces } from "./workspaces.ts";
 import { discover } from "./discover.ts";
@@ -135,6 +136,8 @@ export function api(app: Express, v: View, c: Commands) {
         ...(v.tasks
           ? [
               "host-tasks",
+              "review-batches",
+              "review-latest",
               "manual-delivery",
               "pr-push",
               "named-workspaces",
@@ -161,7 +164,10 @@ export function api(app: Express, v: View, c: Commands) {
         : v.active
           ? allCommands.filter(
               (name) =>
-                !!v.tasks || (name !== "run" && !name.startsWith("workspace-")),
+                !!v.tasks ||
+                (name !== "review-batch" &&
+                  name !== "run" &&
+                  !name.startsWith("workspace-")),
             )
           : [],
     }),
@@ -242,8 +248,24 @@ export function api(app: Express, v: View, c: Commands) {
     const slack = automatic ? slackReviewRequest(request.description) : null;
     if (slack && req.get("X-Workgraph-Client") === "slack")
       throw new HttpError(400, "Supply a GitHub PR URL from the Slack bot.");
+    const links = slack ? await resolveSlackReviews(slack) : [];
+    if (
+      links.length > 1 ||
+      (!slack && automatic && batchLinks(request.description).length)
+    ) {
+      // Slack supplies just the canonical links. No message text goes to Pi.
+      const action = await planReviews(
+        v,
+        slack ? "review " + links.join("\n") : request.description,
+      );
+      return void res.json({
+        hostId,
+        ...(slack ? { via: "slack" } : {}),
+        choices: [batchChoice(action)],
+      });
+    }
     const url = slack
-      ? await resolveSlackReview(slack)
+      ? links[0]
       : automatic &&
         /^(?:review\s+)?(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)$/i.exec(
           request.description.trim(),
@@ -361,6 +383,7 @@ export function api(app: Express, v: View, c: Commands) {
         "follow-up",
         "run",
         "review",
+        "review-batch",
       ].includes(action?.kind) ||
         (action?.kind === "follow-up" &&
           typeof action.instructions === "string" &&

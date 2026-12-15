@@ -52,7 +52,9 @@ Inbox rows carry a short activity preview. Opening the issue or running `workg s
 
 ### On-demand PR reviews
 
-With the `slack-review-links` capability, `POST /api/v1/task-plans` accepts a Slack message permalink alone or after `review`. The host looks up that message with Pi's `slack_read_thread`, verifies the channel and timestamp, then resolves one distinct GitHub PR through the usual GitHub lookup. The preview includes `via: "slack"`. The submitted review contains the pinned GitHub target. No Slack text, permalink or MCP credentials go to the reviewer. Missing, ambiguous or inaccessible links stop before workspace inference.
+With the `slack-review-links` capability, `POST /api/v1/task-plans` accepts a Slack message permalink alone or after `review`. The host uses Pi’s `slack_read_thread`, verifies the channel and timestamp, then resolves the GitHub PRs in that message. The preview includes `via: "slack"`. Reviewers receive pinned GitHub targets. Slack text, permalinks and MCP credentials stay out of their prompts. Missing or inaccessible links stop before workspace inference.
+
+With `review-batches`, preview 2 to 20 distinct PR links in one request. The server validates each head, matches any stacked branches in the same repository and creates separate private review tasks in one transaction. A new review on an existing task pins the latest head and starts a fresh conversation. Questions about an earlier result use its saved findings.
 
 The host uses the installed Pi package's MCP runtime and OAuth store in a short-lived process. This integration was tested with Pi 1.6.0 from Homebrew. Pi's CLI currently has no command to invoke one MCP tool. A package layout or Slack response format change can make lookups unavailable. Use `pi mcp list` and, if needed, `pi mcp login slack` on the work host. The global server must be named `slack`, use `https://mcp.slack.com/mcp` and permit `slack_read_thread`. The lookup ignores project configuration and never calls a model or a Slack write tool.
 
@@ -64,6 +66,12 @@ With `slack-thread-imports`, an explicit `workg import PROJECT "$link"` uses the
 
 The parent timestamp and channel identify the thread within each project. Existing issues imported from a reply are recognized by their saved Slack URL. Repeated imports keep the original snapshot unless you explicitly request a duplicate. Workgraph never polls Slack for subsequent replies. Personal lookups use Pi's OAuth store. Keep any bot credentials in the independent reaction client.
 
+### Queue capacity
+
+`GET /api/v1/work` reports `taskCapacity`. Host tasks share a ceiling of 80% of available logical CPUs, rounded down with a minimum of one worker. Private reviews and independent scratch tasks can run concurrently. Named workspace work is serialized. Set `WORKGRAPHD_REVIEW_CONCURRENCY` or `WORKGRAPHD_SCRATCH_CONCURRENCY` to a positive integer to lower that group’s limit.
+
+The scheduler staggers starts and checks CPU and memory use across the machine. At 80% use of either resource it holds new starts until each pressured resource falls to 70%. Existing processes keep running. Project coordinators have their own limits and contribute to the measured host load. Inspect `task.queuePosition`, `task.waitingFor`, `task.queueReason` and `task.runningTasks` for the reason a particular card is waiting.
+
 ### Review context and standalone tasks
 
 A subscription takes precedence. Otherwise the host matches the base repository against the GitHub `origin` of explicitly named checkout roots with a commit. Exactly one matching checkout gives a requested review the PR title, description, pinned patch and three tools for committed files. The host uses the first available local commit in this order — PR head, PR base, checkout HEAD. The review records that commit and reuses it on follow-up. The patch determines what changed.
@@ -72,7 +80,7 @@ Pi runs in the private task directory. Its only tools are `repo_read`, `repo_lis
 
 The host binds the checkout identity to the preview and checks it again before starting Pi. Unknown and ambiguous matches get the patch alone with tools disabled. An existing patch-only conversation keeps those permissions. Naming a checkout starts no coordinator, discovery or repository polling. Linked PR status still refreshes independently.
 
-The host serializes standalone runs. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Single-agent attempts time out after 30 minutes. Private Git workflows get two hours. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
+Each standalone task has its own directory. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Single-agent host tasks have a 30-minute limit per attempt. Private Git workflows get two hours overall. Pi Workgraph sets its own implementation and revision limits, which default to 90 minutes per attempt. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
 
 ## Test one real pull request
 

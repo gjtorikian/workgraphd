@@ -37,6 +37,11 @@ import { bind, TASKS, type RunAction } from "./taskPlan.ts";
 import { projectIdFor } from "../registry.ts";
 import { checkoutPath, register, unregister } from "./projects.ts";
 import { changeWorkspace } from "./workspaces.ts";
+import {
+  planReviews,
+  latestReviewHead,
+  latestReviewIntent,
+} from "./reviewBatch.ts";
 import { unresolved, verifyMerge, resolveVerified } from "./reconcile.ts";
 import { View, planAt } from "./view.ts";
 import { clean, hash, type Receipt, type Target } from "./journal.ts";
@@ -176,7 +181,16 @@ export class Commands {
           conflict(
             'Use "make a PR" on its own once the change is verified. Workgraph tracks checks after publication. This request started nothing.',
           );
-        if (a.kind === "reconcile") {
+        if (a.kind === "review-batch") {
+          if (!this.view.tasks)
+            throw new HttpError(403, "Private review batches unavailable.");
+          const fresh = await planReviews(this.view, a.description!);
+          if (hash(fresh) !== hash(a))
+            conflict(
+              "PR, dependency or workspace changed. Preview again. Nothing queued.",
+            );
+          this.view.tasks.reviewBatch(fresh, receipt);
+        } else if (a.kind === "reconcile") {
           const record = unresolved(j.db, a.receiptId!, hostId);
           const v = this.view;
           const result = await verifyMerge(
@@ -264,7 +278,7 @@ export class Commands {
                 external = true;
               },
             );
-          } else this.view.tasks.submit(a, receipt);
+          } else await this.view.tasks.control(a, receipt);
         } else if (root || a.kind === "project-remove") {
           await withIssueControl(
             "workgraphd-registry",
@@ -421,7 +435,7 @@ export class Commands {
     r: Receipt,
     external: (pending?: boolean) => void,
     verify?: () => void,
-  ) {
+  ): Promise<void> {
     const v = this.view,
       entry = v.entry(p),
       cwd = entry.path,
@@ -520,6 +534,31 @@ export class Commands {
         conflict("Decision changed");
       return issue;
     };
+    if (
+      !v.reviewSession &&
+      a.target &&
+      (k === "follow-up" || k === "review-again") &&
+      latestReviewIntent(a.instructions)
+    ) {
+      const issue = v.raw(p, a.target.issueId);
+      const pr = issuePullRequest(issue);
+      if (pr && isReviewQueue(issue) && !issue.metadata.workgraph_followup_at) {
+        const headSha = await latestReviewHead(cwd, pr.url, a.instructions);
+        return this.perform(
+          {
+            kind: "review-again",
+            projectId: p,
+            target: a.target,
+            url: pr.url,
+            headSha,
+          },
+          p,
+          r,
+          external,
+          verify,
+        );
+      }
+    }
     if (k === "review" || k === "review-again") {
       const found = await v.targets({ url: a.url, projectId: p });
       const match = found[0];

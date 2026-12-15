@@ -385,7 +385,9 @@ export class Journal {
     const id = hash(p, i, runId, executionId);
     const db = this.db;
     let inserted = false;
-    db.exec("BEGIN IMMEDIATE");
+    // A multi-PR command inserts every task and its first event together.
+    const nested = db.isTransaction;
+    if (!nested) db.exec("BEGIN IMMEDIATE");
     try {
       const row = db.prepare("SELECT * FROM traces WHERE id=?").get(id);
       const old = row ? JSON.parse(String(row.body)) : undefined;
@@ -450,12 +452,13 @@ export class Journal {
         ).run(id, p, i, JSON.stringify(trace), seq, +settled.has(trace.state));
       }
       if (checkpoint) this.checkpoint(...checkpoint);
-      db.exec("COMMIT");
+      if (!nested) db.exec("COMMIT");
     } catch (e) {
-      db.exec("ROLLBACK");
+      if (!nested) db.exec("ROLLBACK");
       throw e;
     }
-    if (inserted) this.change({ topic: "trace", traceId: id, projectId: p });
+    if (inserted && !nested)
+      this.change({ topic: "trace", traceId: id, projectId: p });
     return id;
   }
   offset(id: string) {

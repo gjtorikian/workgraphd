@@ -17,7 +17,7 @@ export function slackReviewRequest(text: string) {
   return ref;
 }
 
-export function slackPull(message: string) {
+export function pullLinks(message: string) {
   // In <url|display text> the label can name a different PR. Never treat
   // a link label, query string, or an adjacent message as another target.
   const text = message.replace(/<([^>|\n]+)\|[^>\n]*>/g, "<$1>");
@@ -28,16 +28,23 @@ export function slackPull(message: string) {
     const pr = parsePullRequestUrl(match[1]!);
     if (pr) links.set(pr.url.toLowerCase(), pr.url);
   }
-  if (links.size !== 1)
+  return [...links.values()];
+}
+
+export function slackPull(message: string) {
+  const links = pullLinks(message);
+  if (links.length !== 1)
     throw new HttpError(
       409,
-      links.size
+      links.length
         ? "Multiple PRs in this Slack message. Paste the GitHub PR URL you want."
         : "No GitHub PR in this Slack message. Paste a PR URL or link the exact reply.",
     );
-  return [...links.values()][0]!;
+  return links[0]!;
 }
 
-export async function resolveSlackReview(ref: SlackRef) {
-  return slackPull(await readSlackMessage(ref));
+export async function resolveSlackReviews(ref: SlackRef) {
+  const text = await readSlackMessage(ref);
+  const links = pullLinks(text);
+  return links.length > 1 ? links : [slackPull(text)];
 }
