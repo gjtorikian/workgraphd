@@ -1,3 +1,4 @@
+import { previewDelivery, resultDiff } from "./delivery.ts";
 import { timingSafeEqual } from "node:crypto";
 import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
@@ -117,7 +118,7 @@ export function api(app: Express, v: View, c: Commands) {
       slackLastSeen,
       capabilities: [
         "changes",
-        ...(v.tasks ? ["host-tasks"] : []),
+        ...(v.tasks ? ["host-tasks", "manual-delivery"] : []),
         "history",
         "review-targets",
         "slack-last-seen",
@@ -194,6 +195,18 @@ export function api(app: Express, v: View, c: Commands) {
         : v.detail(req.params.p, req.params.i),
     ),
   );
+  r.get("/projects/:p/issues/:i/delivery", (req, res) => {
+    if (!v.active || v.reviewSession)
+      throw new HttpError(403, "Delivery requires the active host.");
+    res.json({
+      hostId,
+      ...previewDelivery(v.deliverySource(req.params.p, req.params.i)),
+    });
+  });
+  r.get("/projects/:p/issues/:i/diff", (req, res) => {
+    const source = v.deliverySource(req.params.p, req.params.i);
+    res.json({ hostId, target: source.target, diff: resultDiff(source) });
+  });
   r.get("/projects/:p/issues/:i/timeline", (req, res) => {
     const { p, i } = req.params;
     if (p !== TASKS || !v.tasks) v.raw(p, i);

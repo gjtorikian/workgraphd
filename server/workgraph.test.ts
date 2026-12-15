@@ -236,6 +236,7 @@ describe("readyMetadata", () => {
       workgraph_phase: "ready",
       workgraph_halted: false,
       workgraph_plan_approved: false,
+      workgraph_delivery: "manual",
       workgraph_workflow_class: "planned",
     });
   });
@@ -273,6 +274,7 @@ describe("createStarted", () => {
       workgraph_phase: "ready",
       workgraph_halted: false,
       workgraph_plan_approved: false,
+      workgraph_delivery: "manual",
       workgraph_workflow_class: "planned",
     });
   });

@@ -139,6 +139,22 @@ describe("following a repo's store", () => {
     expect(store.issuesCached(id)[0]!.phase).toBe("implementing");
   });
 
+  it("refreshes the inspected project without polling unrelated stores", async () => {
+    const { store, ids, dirs } = await watch("one", "two");
+    const issues = dirs.map((dir) =>
+      seed(dir, { metadata: lifecycle("ready") }),
+    );
+    store.sync();
+    changed.length = 0;
+    dirs.forEach((dir, i) =>
+      writeElsewhere(dir, issues[i]!, { workgraph_phase: "implementing" }),
+    );
+    store.poll(ids[0]);
+    expect(changed).toEqual([ids[0]]);
+    store.poll();
+    expect(changed).toEqual(ids);
+  });
+
   it("does nothing on a poll when nothing moved", async () => {
     const { store, dir } = await watch("quiet");
     seed(dir);

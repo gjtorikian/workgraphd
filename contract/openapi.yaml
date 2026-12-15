@@ -81,6 +81,34 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Detail' }
         default: { $ref: '#/components/responses/Error' }
+  /projects/{projectId}/issues/{issueId}/delivery:
+    parameters:
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Issue' }
+    get:
+      operationId: previewDelivery
+      summary: Preview creation of a pull request without contacting GitHub
+      responses:
+        '200':
+          description: Local preview
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryPlan' }
+        default: { $ref: '#/components/responses/Error' }
+  /projects/{projectId}/issues/{issueId}/diff:
+    parameters:
+      - { $ref: '#/components/parameters/Project' }
+      - { $ref: '#/components/parameters/Issue' }
+    get:
+      operationId: getVerifiedDiff
+      summary: Read the change accepted by the reviewer and checks
+      responses:
+        '200':
+          description: Local preview
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Diff' }
+        default: { $ref: '#/components/responses/Error' }
   /projects/{projectId}/issues/{issueId}/timeline:
     parameters:
       - { $ref: '#/components/parameters/Project' }
@@ -380,8 +408,8 @@ components:
         task:
           type: object
           properties:
-            mode: { enum: [inspect, standalone] }
-            state: { enum: [queued, working, decision, delivered, failed, halted, interrupted] }
+            mode: { enum: [workflow, inspect, standalone] }
+            state: { enum: [queued, working, decision, verified, delivered, failed, halted, interrupted] }
             paths: { $ref: '#/components/schemas/Paths' }
             after: { $ref: '#/components/schemas/Prerequisites' }
         unconfirmedHalt: { type: boolean }
@@ -391,7 +419,7 @@ components:
       required: [attentionId, kind, summary]
       properties:
         attentionId: { $ref: '#/components/schemas/Id' }
-        kind: { type: string, enum: [decision, plan, escalated, interrupted, review-ready, review-failed, unreviewed, draft, halted, delivered] }
+        kind: { type: string, enum: [decision, plan, escalated, interrupted, review-ready, review-failed, unreviewed, draft, halted, delivered, verified] }
         summary: { type: string }
         decisionId: { $ref: '#/components/schemas/Id' }
         planId: { $ref: '#/components/schemas/Id' }
@@ -411,6 +439,7 @@ components:
         description: { type: string }
         acceptanceCriteria: { type: string }
         plan: { type: string }
+        planning: { type: string }
         review: { type: string }
         workspace: { type: string }
         result: { type: string }
@@ -510,6 +539,7 @@ components:
             - { $ref: '#/components/schemas/IssueControl' }
             - { $ref: '#/components/schemas/PlanDecision' }
             - { $ref: '#/components/schemas/Merge' }
+            - { $ref: '#/components/schemas/Deliver' }
             - { $ref: '#/components/schemas/Delete' }
             - { $ref: '#/components/schemas/Coordinator' }
             - { $ref: '#/components/schemas/ProjectAdd' }
@@ -564,6 +594,9 @@ components:
         paths: { $ref: '#/components/schemas/Paths' }
         projectId: { $ref: '#/components/schemas/Id' }
         workspaceVersion: { $ref: '#/components/schemas/Id' }
+        baseCommit: { $ref: '#/components/schemas/Sha' }
+        baseBranch: { type: string }
+        githubRepository: { type: string }
         after: { $ref: '#/components/schemas/Prerequisites' }
     ProjectAdd:
       type: object
@@ -669,6 +702,34 @@ components:
       else:
         not:
           required: [feedback]
+    Deliver:
+      type: object
+      additionalProperties: false
+      required: [kind, target, repository, baseCommit, baseBranch, tree, branch, title, confirmed]
+      properties:
+        kind: { const: deliver }
+        target: { $ref: '#/components/schemas/Target' }
+        repository: { type: string }
+        baseBranch: { type: string }
+        baseCommit: { $ref: '#/components/schemas/Sha' }
+        tree: { $ref: '#/components/schemas/Sha' }
+        branch: { type: string }
+        title: { type: string }
+        confirmed: { const: true }
+    DeliveryPlan:
+      type: object
+      required: [hostId, action, stat]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        action: { $ref: '#/components/schemas/Deliver' }
+        stat: { type: string }
+    Diff:
+      type: object
+      required: [hostId, target, diff]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        target: { $ref: '#/components/schemas/Target' }
+        diff: { type: string }
     Merge:
       type: object
       additionalProperties: false

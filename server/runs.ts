@@ -501,7 +501,11 @@ export function createRunManager(deps: RunManagerDeps) {
     // Preflight BEFORE spawning — a refusal must leave nothing running.
     await preflightWorkgraph();
 
-    const { args, env } = buildLaunchArgs(deps.registry.getLaunchConfig());
+    // A successful review leaves a local result. Never inherit an automatic
+    // publisher or background action from an old profile or the shell.
+    const { finalization: _unused, ...config } =
+      deps.registry.getLaunchConfig();
+    const { args, env } = buildLaunchArgs(config);
     // A repo that cannot be read for its check still gets its run: the run
     // then behaves as it would have with no check known.
     const projectEnv = deps.projectEnv
@@ -535,7 +539,12 @@ export function createRunManager(deps: RunManagerDeps) {
       ],
       {
         cwd: entry.path,
-        env: piEnv({ ...env, ...projectEnv }),
+        env: piEnv({
+          ...env,
+          ...projectEnv,
+          WORKGRAPH_FINALIZATION: "",
+          WORKGRAPH_OUTCOME: "",
+        }),
         stdio: ["pipe", "pipe", "pipe"],
       },
     );

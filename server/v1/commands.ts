@@ -1,3 +1,9 @@
+import {
+  deliveryIntent,
+  publish,
+  waitingForDelivery,
+  type Deliver,
+} from "./delivery.ts";
 import { reviewPlan } from "../../shared/plan-review.ts";
 import fs from "node:fs";
 import { parse } from "yaml";
@@ -137,6 +143,15 @@ export class Commands {
       try {
         if (j.unknown().some((u) => u.scope === scope))
           conflict("Inspect unresolved command");
+        if (
+          (["run", "create"].includes(a.kind) &&
+            deliveryIntent(a.description)) ||
+          (["follow-up", "answer"].includes(a.kind) &&
+            deliveryIntent(a.instructions))
+        )
+          conflict(
+            "Select a verified change and use workg deliver REF to preview a PR.",
+          );
         if (a.kind === "run") {
           const run = a as RunAction;
           if (!this.view.tasks)
@@ -176,6 +191,14 @@ export class Commands {
             )
               conflict("PR or workspace changed. Preview again.");
             this.view.tasks.review(match.url, match.headSha, receipt);
+          } else if (a.kind === "deliver") {
+            await this.view.tasks.deliver(
+              a as unknown as Deliver,
+              receipt,
+              () => {
+                external = true;
+              },
+            );
           } else this.view.tasks.submit(a, receipt);
         } else if (root || a.kind === "project-remove") {
           await withIssueControl(
@@ -499,6 +522,35 @@ export class Commands {
           });
         return;
       }
+      if (k === "deliver") {
+        const published = await publish(
+          a as unknown as Deliver,
+          () => {
+            guard();
+            return v.deliverySource(p, id);
+          },
+          external,
+        );
+        atomic(cwd, () => {
+          guard();
+          patchIssue(
+            cwd,
+            id,
+            {
+              metadata: {
+                workgraph_delivery: "published",
+                workgraphd_delivery_url: published.url,
+                workgraphd_delivery_commit: published.commit,
+                workgraphd_command: r.commandId,
+              },
+            },
+            uiActor(),
+          );
+        });
+        r.summary = published.url;
+        result("pr-created", id);
+        return;
+      }
       if (k === "merge") {
         const url = issuePullRequest(issue)?.url;
         if (
@@ -550,6 +602,21 @@ export class Commands {
       atomic(cwd, () => {
         guard();
         if (k === "close") {
+          if (waitingForDelivery(issue)) {
+            patchIssue(
+              cwd,
+              id,
+              {
+                metadata: {
+                  workgraph_delivery: "kept",
+                  workgraphd_command: r.commandId,
+                },
+              },
+              uiActor(),
+            );
+            result("archived", id);
+            return;
+          }
           patchIssue(
             cwd,
             id,

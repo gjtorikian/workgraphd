@@ -31,6 +31,9 @@ export function parsePullRequestUrl(candidate: string) {
 /** Only delivery receipts and source links identify this issue's own PR. */
 export function issuePullRequest(issue: Issue) {
   for (const candidate of [
+    typeof issue.metadata.workgraphd_delivery_url === "string"
+      ? issue.metadata.workgraphd_delivery_url
+      : undefined,
     finalizationReceipt(issue.metadata).prUrl,
     typeof issue.metadata.workgraph_followup_pr_url === "string"
       ? issue.metadata.workgraph_followup_pr_url

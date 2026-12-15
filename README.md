@@ -21,6 +21,16 @@ Configuration defaults to `~/.config/workgraphd` and service state defaults to `
 
 The active host resolves a free-form task through `POST /api/v1/task-plans`. The operator chooses an exact plan and submits it through the normal receipt API. A subscribed checkout uses the existing issue workflow. Standalone tasks are addressed as `tasks/ID` in the same Inbox. No synthetic repository is added. The command `workg subscriptions` shows only watched repositories.
 
+For a writable, unsubscribed Git checkout the plan pins the committed HEAD, current branch and GitHub origin when present. The host makes a private local clone under its task directory, removes the remote and runs a coordinator on one private issue. A user can continue that result without subscribing. A missing check prompts for `/check COMMAND` through the versioned decision mechanism before any model work. Only supply a trusted single-line verification command. Scratch work, non-Git folders, comparisons and patch-only reviews use the existing single-agent paths.
+
+### Review and delivery
+
+New implementations use `planned` unless System One reports at least 60% probability of low priority. That shortcut selects `reviewed` and skips the written plan. Both paths stop locally. `PWUI_TRIAGE=0` disables the shortcut. The daemon suppresses automatic finalization and outcome jobs even when an older registry or environment includes them. `workgraph_delivery=manual` carries the same boundary to the core. Existing historical issues keep their previous state.
+
+The Inbox projects a closed, accepted issue with matching proof as **verified**. `workg diff REF` compares the reviewed Git tree with its base. `workg close REF` archives it locally. `workg deliver REF --preview` reads only local data. After operator confirmation, the versioned `deliver` command checks the proof and GitHub destination again, verifies the branch is unused and the remote base matches, creates a commit from the reviewed tree, pushes a new branch and opens one pull request with `gh`. It never merges. An uncertain response leaves a receipt for inspection and blocks another publication attempt for the issue.
+
+### Workspace search
+
 The default search roots are `~/Developer`, `~/src` and `~/code`. For local names, create `workspaces.json` beside the service profile. The resolver reads this file at preview time.
 
 ```json
@@ -32,7 +42,7 @@ The default search roots are `~/Developer`, `~/src` and `~/code`. For local name
 
 Roots replace the defaults. A bounded search checks up to three directory levels, skipping symlinks, hidden folders and checkout contents. Exact aliases and explicit paths skip the model. For other requests a tool-free Pi invocation extracts repository names from the request. The host resolves local paths, returns choices for ambiguity and rechecks workspace identity before launching work.
 
-The host serializes standalone runs. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Standalone attempts time out after 30 minutes. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
+The host serializes standalone runs. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Single-agent attempts time out after 30 minutes. Private Git workflows get two hours. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
 
 ## Test one real pull request
 
@@ -111,6 +121,14 @@ The v1 contract lives in [contract](contract). The journal holds redacted event 
 Run `node --import tsx scripts/benchmark.mjs /absolute/path/to/workg` to exercise a disposable registry. The supervisor, shared projections and their existing tests originate from pi-workgraph-ui at f12f08f under the included MIT license. The transition module in shared/plan-review.ts is pinned from pi-workgraph. Keep it synchronized when changing plan policy.
 
 For a migration rehearsal, run `node --import tsx scripts/verify-restore.mjs BACKUP_DIRECTORY LEGACY_CHECKOUT /absolute/path/to/workg` from this checkout. It restores the database snapshots into a temporary directory, verifies integrity, reads them with the observer and compares identity, status, column, attention, actionable decisions and PR state with the legacy reader. It exercises neither external providers nor worktree recovery.
+
+## Rehearse implementation and local review
+
+With Pi on the path and a local pi-workgraph development checkout, run the following command. The rehearsal uses the real Pi coordinator, test executors and a simulated System One response. It uses a temporary Pi home, disables network Git, and checks the two planning paths, the missing-check prompt, diff, PR preview and archive. It creates no PR.
+
+```sh
+node --import tsx scripts/rehearse-workflow.mjs "$(command -v workg)" "$HOME/Developer/pi-workgraph"
+```
 
 ## Rehearse the operator flow
 

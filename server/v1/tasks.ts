@@ -6,6 +6,17 @@ import { HttpError } from "../httpError.ts";
 import { reviewPatch } from "../github.ts";
 import { piEnv } from "../piEnv.ts";
 import type { Registry } from "../registry.ts";
+import { closeLocalWorkspace } from "../store.ts";
+import { cleanCheck } from "../../shared/check.ts";
+import type { Triage } from "../triage.ts";
+import {
+  privateRoot,
+  privateIssue,
+  runPrivate,
+  type LocalResult,
+} from "./privateWorkflow.ts";
+import { publish, type Deliver, type DeliverySource } from "./delivery.ts";
+import { planAt, planningFor } from "./view.ts";
 import { eventsOf } from "./observer.ts";
 import {
   clean,
@@ -21,6 +32,7 @@ type State =
   | "queued"
   | "working"
   | "decision"
+  | "verified"
   | "delivered"
   | "interrupted"
   | "failed"
@@ -29,6 +41,9 @@ type Turn = { at: string; input: string; output?: string; run: string };
 type Task = {
   id: string;
   plan: RunAction;
+  local?: LocalResult;
+  needsCheck?: boolean;
+  checkCommand?: string;
   review?: { url: string; headSha: string };
   state: State;
   revision: number;
@@ -43,6 +58,7 @@ type Control = {
   decisionId?: string;
 };
 const running = (t: Task) => t.state === "working" || t.state === "queued";
+const complete = (t: Task) => t.state === "verified" || t.state === "delivered";
 const latest = (t: Task) => t.turns.at(-1)!;
 const identity = (t: Task) => ({
   projectId: TASKS,
@@ -66,11 +82,17 @@ function terminate(child: ChildProcess) {
 // daemon journal, never in a repo registry or in a project's issue store.
 export class Tasks {
   private live?: { id: string; child: ChildProcess };
+  private workflow?: {
+    id: string;
+    controller: AbortController;
+    done: Promise<void>;
+  };
   private stopped = true;
   private fetching?: string;
   constructor(
     private j: Journal,
     private registry: Registry,
+    private triage: Triage,
   ) {
     this.j.db.exec(
       "CREATE TABLE IF NOT EXISTS host_tasks(id TEXT PRIMARY KEY, body TEXT NOT NULL)",
@@ -90,6 +112,17 @@ export class Tasks {
   }
   stop() {
     this.stopped = true;
+    if (this.workflow) {
+      const { id, controller } = this.workflow;
+      controller.abort();
+      const task = this.get(id);
+      if (task.state === "working")
+        this.finish(
+          task,
+          "interrupted",
+          "Host stopped. Inspect the last attempt before retrying.",
+        );
+    }
     if (this.live) {
       const { id, child } = this.live;
       this.live = undefined;
@@ -100,6 +133,7 @@ export class Tasks {
         "Host stopped. Inspect the last attempt before retrying.",
       );
     }
+    return this.workflow?.done;
   }
   private all(all = false): Task[] {
     return this.j.db
@@ -131,6 +165,7 @@ export class Tasks {
     const active = running(t),
       done = t.closed;
     const run = latest(t);
+    const verified = t.state === "verified";
     const actions = done
       ? ["follow-up"]
       : active
@@ -139,8 +174,9 @@ export class Tasks {
           ? ["answer", "close"]
           : [
               "follow-up",
-              ...(t.state === "delivered" ? [] : ["resume"]),
+              ...(complete(t) ? [] : ["resume"]),
               "close",
+              ...(verified && t.local?.publishable ? ["deliver"] : []),
             ];
     const attention =
       active || done
@@ -158,7 +194,7 @@ export class Tasks {
         ? "closed"
         : active
           ? "in_progress"
-          : t.state === "delivered"
+          : complete(t)
             ? "open"
             : "blocked",
       phase: done
@@ -172,12 +208,20 @@ export class Tasks {
           ? "ready"
           : active
             ? "working"
-            : t.state === "delivered"
+            : complete(t)
               ? "ready"
               : "escalated",
       actions,
       attention,
-      pullRequest: t.review ? { ...t.review, state: "UNKNOWN" } : undefined,
+      pullRequest: t.local?.published
+        ? {
+            url: t.local.published.url,
+            state: "UNKNOWN",
+            headSha: t.local.published.commit,
+          }
+        : t.review
+          ? { ...t.review, state: "UNKNOWN" }
+          : undefined,
       current: active ? this.j.executions(TASKS, t.id)[0] : undefined,
       task: {
         state: t.state,
@@ -196,13 +240,85 @@ export class Tasks {
       path.join(process.env.WORKGRAPHD_STATE_DIR!, "tasks", t.id)
     );
   }
+  deliverySource(id: string): DeliverySource {
+    const t = this.get(id);
+    if (t.closed || t.state !== "verified" || !t.local)
+      throw new HttpError(409, "No reviewed implementation awaiting delivery.");
+    // The preview reads the issue and its proof synchronously. A publication
+    // reopens both after each async step so a stale proof cannot be reused.
+    setImmediate(() => closeLocalWorkspace(privateRoot(id)));
+    const issue = privateIssue(id, t.local.issueId);
+    if (issue.metadata.workgraph_base_commit !== t.plan.baseCommit)
+      throw new HttpError(
+        409,
+        "Reviewed base changed. Inspect before continuing.",
+      );
+    return {
+      cwd: privateRoot(id),
+      source: t.plan.paths[0]!,
+      issue,
+      target: this.card(t).target,
+      repo: t.plan.githubRepository,
+      branch: t.plan.baseBranch,
+    };
+  }
+  async deliver(a: Deliver, r: Receipt, external: () => void) {
+    const id = a.target.issueId;
+    const t = this.get(id);
+    if (
+      a.target.version !== version(t) ||
+      !t.local ||
+      !this.card(t).actions.includes("deliver")
+    )
+      throw new HttpError(
+        409,
+        "No verified change ready. Inspect the task again.",
+      );
+    t.local.published = await publish(
+      a,
+      () => this.deliverySource(id),
+      external,
+    );
+    t.state = "delivered";
+    t.local.publishable = false;
+    latest(t).output = t.local.published.url;
+    this.save(t);
+    r.summary = t.local.published.url;
+    r.results.push({ projectId: TASKS, issueId: id, outcome: "pr-created" });
+  }
   detail(id: string) {
     const t = this.get(id);
+    let plan, review, workspace, planning;
+    if (t.local) {
+      try {
+        const issue = privateIssue(id, t.local.issueId);
+        plan = planAt(privateRoot(id), t.local.issueId)?.text;
+        planning = planningFor(issue);
+        review = clean(String(issue.metadata.workgraph_last_verdict || ""));
+        workspace = clean(
+          String(issue.metadata.workgraph_workspace_path || ""),
+        );
+      } catch {
+        // The task's history remains readable even if the checkout was removed.
+      } finally {
+        if (!running(t)) closeLocalWorkspace(privateRoot(id));
+      }
+    }
     return {
       issue: this.card(t),
       description: clean(t.plan.description, 20000),
       result: latest(t).output,
-      workspace: t.plan.paths.length ? t.plan.paths.join("\n") : this.cwd(t),
+      workspace:
+        workspace ||
+        t.local?.workspace ||
+        (t.plan.mode === "workflow"
+          ? privateRoot(id)
+          : t.plan.paths.length
+            ? t.plan.paths.join("\n")
+            : this.cwd(t)),
+      plan,
+      planning,
+      review,
       executions: this.j.executions(TASKS, id),
       artifacts: [],
       turns: t.turns.map((turn) => ({
@@ -225,12 +341,7 @@ export class Tasks {
       ...plan,
       readOnly: plan.mode === "inspect",
     });
-    if (
-      fresh.workspaceVersion !== plan.workspaceVersion ||
-      fresh.mode !== plan.mode ||
-      fresh.projectId ||
-      hash(fresh.paths) !== hash(plan.paths)
-    )
+    if (fresh.projectId || hash(fresh) !== hash(plan))
       throw new HttpError(409, "Workspace changed. Preview a new task.");
   }
   review(url: string, headSha: string, r: Receipt) {
@@ -269,6 +380,7 @@ export class Tasks {
       )
         throw new HttpError(409, "Task changed. Refresh before submitting.");
       if (action.kind === "halt") {
+        if (this.workflow?.id === t.id) this.workflow.controller.abort();
         if (this.live?.id === t.id) {
           terminate(this.live.child);
           this.live = undefined;
@@ -281,8 +393,22 @@ export class Tasks {
         if (action.kind === "answer" && action.decisionId !== latest(t).run)
           throw new HttpError(409, "Question changed.");
         this.validate(t.plan);
-        const input =
+        let input =
           action.kind === "resume" ? latest(t).input : action.instructions!;
+        if (action.kind === "answer" && t.needsCheck) {
+          const command = /^\/check[ \t]+(.+)$/.exec(input.trim())?.[1];
+          const parsed = cleanCheck({ command });
+          if ("problem" in parsed || !parsed.check)
+            throw new HttpError(
+              400,
+              "Use /check followed by one verification command on a single line.",
+            );
+          t.checkCommand = parsed.check.command;
+          t.needsCheck = false;
+          // The answer configures this task. Never give it to the model as
+          // an instruction or replace the original implementation request.
+          input = latest(t).input;
+        }
         t.turns.push({ at: now(), input, run: r.commandId });
         t.state = "queued";
         t.closed = false;
@@ -333,20 +459,27 @@ export class Tasks {
     if (!this.stopped) setImmediate(() => this.pump());
   }
   private pump() {
-    if (this.stopped || this.live || this.fetching) return;
+    if (this.stopped || this.live || this.fetching || this.workflow) return;
     for (const t of this.all()) {
       if (t.state !== "queued") continue;
       const deps = (t.plan.after ?? []).map((id) => this.get(id));
-      if (deps.some((d) => d.closed && d.state !== "delivered")) {
+      if (deps.some((d) => d.closed && !complete(d))) {
         this.finish(t, "failed", "A prerequisite closed without a result.");
         continue;
       }
-      if (deps.some((d) => d.state !== "delivered")) continue;
+      if (deps.some((d) => !complete(d))) continue;
       try {
         this.validate(t.plan);
         if (t.review) {
           this.fetching = t.id;
           void this.fetchReview(t);
+        } else if (t.plan.mode === "workflow") {
+          const controller = new AbortController();
+          this.workflow = {
+            id: t.id,
+            controller,
+            done: this.runWorkflow(t, deps, controller.signal),
+          };
         } else this.run(t, deps);
       } catch (e) {
         this.finish(
@@ -358,6 +491,60 @@ export class Tasks {
         );
       }
       return;
+    }
+  }
+  private async runWorkflow(t: Task, deps: Task[], signal: AbortSignal) {
+    t.state = "working";
+    this.save(t);
+    const current = () =>
+      !this.stopped &&
+      !signal.aborted &&
+      version(this.get(t.id)) === version(t);
+    try {
+      this.j.append(
+        identity(t),
+        { at: now(), kind: "lifecycle", summary: "Starting private workflow" },
+        "working",
+      );
+      const result = await runPrivate({
+        id: t.id,
+        plan: t.plan,
+        input: latest(t).input,
+        commandId: latest(t).run,
+        checkCommand: t.checkCommand,
+        local: t.local,
+        prerequisites: deps.map((d) => ({
+          id: d.id,
+          result: latest(d).output?.slice(0, 6000),
+        })),
+        journal: this.j,
+        registry: this.registry,
+        triage: this.triage,
+        signal,
+        created: (local) => {
+          if (!current()) throw new HttpError(409, "Task stopped.");
+          t.local = local;
+          this.save(t);
+        },
+      });
+      if (!current()) return;
+      t.local = result.local;
+      t.needsCheck = result.needsCheck;
+      latest(t).output = clean(result.output, 20000);
+      this.finish(t, result.state);
+    } catch (e) {
+      if (current())
+        this.finish(
+          t,
+          "failed",
+          e instanceof HttpError
+            ? clean(e.message)
+            : "Cannot run the private workflow. Check Git, Pi and the selected checkout.",
+        );
+    } finally {
+      closeLocalWorkspace(privateRoot(t.id));
+      this.workflow = undefined;
+      if (!this.stopped) setImmediate(() => this.pump());
     }
   }
   private async fetchReview(t: Task) {

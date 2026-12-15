@@ -356,6 +356,11 @@ function required(cwd: string): DatabaseSync {
   return handle.db;
 }
 
+/** A one-off task has no store watcher. Release its local handle after use. */
+export function closeLocalWorkspace(cwd: string): void {
+  drop(inRepo(cwd));
+}
+
 /** Close every open handle (shutdown, tests). */
 export function closeAllStores(): void {
   for (const file of [...handles.keys()]) drop(file);
@@ -393,7 +398,7 @@ function prefixOf(db: DatabaseSync): string {
  * checked in; in central mode nothing is written inside the repository at
  * all.
  */
-export function initWorkspace(dir: string): Workspace {
+export function initWorkspace(dir: string, local = false): Workspace {
   if (process.env.WORKGRAPHD_MODE === "observer")
     throw Error("Read-only observer");
   const here = path.resolve(dir);
@@ -406,7 +411,7 @@ export function initWorkspace(dir: string): Workspace {
       created: false,
     };
   }
-  const policy = policyFor(resolveRepoRoot(here));
+  const policy = local ? { central: false } : policyFor(resolveRepoRoot(here));
   const root = policy.central ? resolveRepoRoot(here) : here;
   const databasePath = policy.central ? centralPath(root) : inRepo(root);
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -537,7 +542,19 @@ export function changeToken(cwd: string): string | null {
   return `${handle.inode}:${row.data_version}`;
 }
 
-/** An issue's comments, oldest first; empty when there are none. */
+/** The Inbox only needs the last proof, even on a long-running issue. */
+export function latestProofStamp(cwd: string, id: string): string | undefined {
+  const row = existing(cwd)
+    ?.db.prepare(
+      "SELECT text FROM comments WHERE issue_id = ? AND text GLOB 'workgraph-proof stamp *' ORDER BY id DESC LIMIT 1",
+    )
+    .get(id);
+  return typeof row?.text === "string"
+    ? row.text.slice("workgraph-proof stamp ".length)
+    : undefined;
+}
+
+/** An issue's comments, oldest first. Empty when there are none. */
 export function listComments(cwd: string, id: string): StoreComment[] {
   const handle = existing(cwd);
   if (!handle) return [];

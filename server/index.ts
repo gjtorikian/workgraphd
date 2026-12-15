@@ -381,7 +381,7 @@ async function main(): Promise<void> {
     throw Error("Registry changed during startup");
   view.init();
   if (active && !reviewSession && !registry.get(TASKS))
-    view.tasks = new Tasks(journal, registry);
+    view.tasks = new Tasks(journal, registry, triage);
   identity.bind();
   if (active && !reviewSession) {
     // A review that was queued or running when the last server stopped is not
@@ -426,7 +426,7 @@ async function shutdown() {
   draining = true;
   automating = false;
   transportV1.stop();
-  view.tasks?.stop();
+  const stoppingTasks = view.tasks?.stop();
   http.close();
   autoRun.stop();
   autoReview.stop();
@@ -434,7 +434,10 @@ async function shutdown() {
   const deadline = new Promise<void>((resolve) =>
     setTimeout(resolve, 15000).unref(),
   );
-  await Promise.race([deadline, Promise.allSettled([...commands.inFlight])]);
+  await Promise.race([
+    deadline,
+    Promise.allSettled([...commands.inFlight, stoppingTasks]),
+  ]);
   await Promise.race([
     deadline,
     Promise.allSettled(

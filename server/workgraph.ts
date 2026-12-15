@@ -78,6 +78,7 @@ export function readyMetadata(
     [LIFECYCLE_VERSION_KEY]: 1,
     [PHASE_KEY]: "ready",
     workgraph_halted: false,
+    workgraph_delivery: "manual",
     // A plan approval from an earlier attempt must never carry over: work
     // that runs again plans afresh (pi-workgraph stamps the same).
     workgraph_plan_approved: false,

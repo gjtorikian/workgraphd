@@ -129,8 +129,9 @@ export class ProjectStore {
    * Re-read each repo whose store moved since the last look. A repo in an
    * error state is always re-read: that is how it recovers on its own.
    */
-  poll(): void {
+  poll(projectId?: string): void {
     for (const entry of this.registry.list()) {
+      if (projectId !== undefined && entry.id !== projectId) continue;
       const state = this.states.get(entry.id);
       if (!state || state.error !== null) {
         this.read(entry);

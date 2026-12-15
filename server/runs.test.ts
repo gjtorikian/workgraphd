@@ -456,6 +456,25 @@ describe("onChange", () => {
 });
 
 describe("what one project's run is told", () => {
+  it("never starts a publisher or outcome job inherited from an older installation", async () => {
+    const { calls } = installSpawner();
+    const { manager } = makeManager({
+      defaults: {
+        finalization: { instructions: "Push and open a PR" },
+        subagentsExecutor: { enabled: true },
+      },
+      projectEnv: async () => ({
+        WORKGRAPH_FINALIZATION: "legacy",
+        WORKGRAPH_OUTCOME: "legacy",
+      }),
+    });
+    await manager.launch("p1");
+    expect(calls[0]!.opts.env).toMatchObject({
+      WORKGRAPH_FINALIZATION: "",
+      WORKGRAPH_OUTCOME: "",
+      WORKGRAPH_PLAN_APPROVAL: "auto",
+    });
+  });
   it("adds the project's own environment, each project its own", async () => {
     const { calls } = installSpawner();
     const { manager } = makeManager({

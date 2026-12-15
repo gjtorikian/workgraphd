@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { HttpError } from "../httpError.ts";
 import { registryPath, type Registry } from "../registry.ts";
 import { resolveRepoRoot } from "../store.ts";
@@ -23,6 +23,9 @@ export type RunAction = {
   mode: "workflow" | "standalone" | "inspect";
   workspaceVersion: string;
   projectId?: string;
+  baseCommit?: string;
+  baseBranch?: string;
+  githubRepository?: string;
   after?: string[];
 };
 export const taskFlags = [
@@ -171,6 +174,43 @@ async function infer(description: string) {
   return value as { names: string[]; readOnly: boolean };
 }
 
+// Only a writable, unsubscribed Git checkout needs a private coordinator.
+// Pin the committed snapshot and destination so a later confirmation cannot
+// be redirected by a branch switch or by replacing the repository.
+function checkoutSnapshot(root: string) {
+  if (!fs.existsSync(path.join(resolveRepoRoot(root), ".git"))) return;
+  function git(...args: string[]) {
+    return execFileSync("git", ["--no-replace-objects", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trimEnd();
+  }
+  let baseCommit: string, top: string;
+  try {
+    top = fs.realpathSync(git("rev-parse", "--show-toplevel"));
+    baseCommit = git("rev-parse", "--verify", "HEAD^{commit}");
+  } catch {
+    throw new HttpError(
+      409,
+      "Choose a Git checkout with a committed HEAD, or inspect with --read-only.",
+    );
+  }
+  if (top !== root)
+    throw new HttpError(
+      409,
+      "Choose the checkout root for implementation, or use --read-only.",
+    );
+  let baseBranch: string | undefined;
+  try {
+    baseBranch = git("symbolic-ref", "--quiet", "--short", "HEAD");
+  } catch {
+    // A detached checkout can still produce a local result.
+  }
+  return { baseCommit, baseBranch, githubRepository: repository(root) };
+}
+
 export function bind(registry: Registry, req: PlanRequest): RunAction {
   const paths = [...new Set((req.paths ?? []).map(directory))];
   if (req.scratch && paths.length)
@@ -191,11 +231,16 @@ export function bind(registry: Registry, req: PlanRequest): RunAction {
   });
   const projectId =
     identities.length === 1 && !req.readOnly ? identities[0]![4] : undefined;
-  const mode = projectId
-    ? "workflow"
-    : req.readOnly || paths.length > 1
-      ? "inspect"
-      : "standalone";
+  const snapshot =
+    !projectId && !req.readOnly && paths.length === 1
+      ? checkoutSnapshot(paths[0]!)
+      : undefined;
+  const mode =
+    projectId || snapshot
+      ? "workflow"
+      : req.readOnly || paths.length > 1
+        ? "inspect"
+        : "standalone";
   if (projectId && req.after?.length)
     throw new HttpError(
       400,
@@ -206,7 +251,10 @@ export function bind(registry: Registry, req: PlanRequest): RunAction {
     description: req.description,
     paths,
     mode,
-    workspaceVersion: hash(identities, mode),
+    workspaceVersion: snapshot
+      ? hash(identities, mode, snapshot)
+      : hash(identities, mode),
+    ...snapshot,
     ...(projectId ? { projectId } : {}),
     ...(req.after?.length ? { after: req.after } : {}),
   };
@@ -303,7 +351,16 @@ export async function planTasks(registry: Registry, req: PlanRequest) {
     const action = bind(registry, { ...req, paths, readOnly });
     const label =
       action.mode === "workflow"
-        ? "Project workflow"
+        ? action.projectId
+          ? "Project workflow · review locally · PR by request"
+          : "One-off workflow · " +
+            (action.baseBranch ?? "detached HEAD") +
+            " @ " +
+            action.baseCommit!.slice(0, 8) +
+            " · review locally" +
+            (action.githubRepository && action.baseBranch
+              ? " · PR by request"
+              : "")
         : action.mode === "inspect"
           ? "Read-only inspection"
           : paths.length

@@ -1,3 +1,9 @@
+import {
+  acceptedProof,
+  canDeliver,
+  waitingForDelivery,
+  type DeliverySource,
+} from "./delivery.ts";
 import { TASKS } from "./taskPlan.ts";
 import type { Tasks } from "./tasks.ts";
 import { repository } from "./projects.ts";
@@ -34,6 +40,7 @@ const exec = promisify(execFile);
 export const allCommands = [
   "run",
   "create",
+  "deliver",
   "import",
   "review",
   "review-again",
@@ -51,6 +58,16 @@ export const allCommands = [
   "project-add",
   "project-remove",
 ];
+export function planningFor(i: Issue) {
+  if (!i.metadata.workgraph_delivery) return;
+  const score = i.metadata.pwui_triage_low;
+  const note =
+    typeof score === "number"
+      ? " · System One scored low priority " + Math.round(score * 100) + "%"
+      : "";
+  if (i.workflowClass === "reviewed") return "Skipped written plan" + note;
+  if (i.workflowClass === "planned") return "Plan first" + note;
+}
 export function planAt(path: string, id: string) {
   const last = listComments(path, id)
     .filter((c) => c.text.startsWith("workgraph-plan plan "))
@@ -88,6 +105,8 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
   if (reviewInFlight(i)) return [];
   if (haltUnconfirmed(i)) return ["halt"];
   const a = ["delete"];
+  if (waitingForDelivery(i))
+    return ["follow-up", "close", ...(canDeliver(i) ? ["deliver"] : [])];
   // Merged questions and plans remain in the audit. The issue no longer
   // presents those decisions, even when the stored row predates the merge.
   if (
@@ -221,9 +240,11 @@ export class View {
           url: ref.url,
           state: i.pullRequest?.state ?? "UNKNOWN",
           headSha:
-            typeof m.workgraphd_review_head === "string"
-              ? m.workgraphd_review_head
-              : undefined,
+            typeof m.workgraphd_delivery_commit === "string"
+              ? m.workgraphd_delivery_commit
+              : typeof m.workgraphd_review_head === "string"
+                ? m.workgraphd_review_head
+                : undefined,
         }
       : undefined;
     const version = hash(
@@ -247,8 +268,24 @@ export class View {
       m.pwui_review_state,
       m.workgraphd_outdated,
       m.workgraph_followup_at,
+      ...(m.workgraph_delivery
+        ? [
+            i.title,
+            m.workgraph_delivery,
+            m.workgraph_accepted_tree,
+            m.workgraph_result_tree,
+            m.workgraph_base_tree,
+            m.workgraph_base_commit,
+          ]
+        : []),
     );
-    const reason = attentionFor(i, time);
+    const ready = waitingForDelivery(i);
+    const verified = ready && !stale && !!acceptedProof(this.entry(p).path, i);
+    const reason = ready
+      ? verified
+        ? "verified"
+        : "escalated"
+      : attentionFor(i, time);
     const kind = reason === "decision" && !decision?.id ? "escalated" : reason;
     const uid = this.journal.attention(
       hash(this.hostId, p, id),
@@ -271,10 +308,15 @@ export class View {
           kind,
           attentionId: uid,
           summary: clean(
-            (outdated ? "Review outdated. " : "") +
-              (this.reviewSession && kind === "review-ready"
-                ? "Type a suggestion to ask Pi about these findings."
-                : decision?.question || nextStep(i, time)),
+            ready && !verified
+              ? "Local result lacks a matching review or check. Follow up to verify or close it."
+              : ready
+                ? "Local result ready. " +
+                  String(m.workgraph_last_verdict || "Inspect before delivery.")
+                : (outdated ? "Review outdated. " : "") +
+                  (this.reviewSession && kind === "review-ready"
+                    ? "Type a suggestion to ask Pi about these findings."
+                    : decision?.question || nextStep(i, time)),
             20000,
           ),
           decisionId: kind === "decision" ? decision?.id : undefined,
@@ -326,19 +368,26 @@ export class View {
       title: clean(i.title),
       status: i.status,
       phase,
-      displayState: column === "draft" ? "paused" : column,
+      displayState: ready
+        ? verified
+          ? "ready"
+          : "escalated"
+        : column === "draft"
+          ? "paused"
+          : column,
       actions:
         this.active && !stale
           ? actions(i, plan).filter(
               (action) =>
-                !this.reviewSession ||
-                ((action === "review" ||
-                  (action === "review-again" && !reviewInFlight(i)) ||
-                  (action === "merge" &&
-                    this.reviewSession.allowMerge &&
-                    pullRequest?.headSha === this.reviewSession.headSha)) &&
-                  !outdated &&
-                  ref?.url === this.reviewSession.url),
+                (action !== "deliver" || (verified && this.repos.has(p))) &&
+                (!this.reviewSession ||
+                  ((action === "review" ||
+                    (action === "review-again" && !reviewInFlight(i)) ||
+                    (action === "merge" &&
+                      this.reviewSession.allowMerge &&
+                      pullRequest?.headSha === this.reviewSession.headSha)) &&
+                    !outdated &&
+                    ref?.url === this.reviewSession.url)),
             )
           : [],
       attention,
@@ -450,9 +499,27 @@ export class View {
     const root = this.entry(p).path;
     return buildTimeline(listComments(root, id));
   }
+  deliverySource(p: string, id: string): DeliverySource {
+    if (p === TASKS && this.tasks) return this.tasks.deliverySource(id);
+    const issue = this.raw(p, id);
+    const card = this.card(p, issue);
+    if (!waitingForDelivery(issue))
+      throw new HttpError(409, "No local implementation awaiting delivery.");
+    const cwd = this.entry(p).path;
+    return {
+      issue,
+      target: card.target,
+      cwd,
+      source: cwd,
+      repo: this.repos.get(p),
+    };
+  }
   detail(p: string, id: string) {
     const root = this.entry(p).path,
       i = this.raw(p, id);
+    // A coordinator can commit between Inbox polls. A caller that just saw
+    // the new result must see the same actions in its next Inbox lookup.
+    this.store.poll(p);
     const issue = this.card(p, i, undefined, Date.now(), this.project(p).stale);
     const events = this.history(p, id);
     const note = latestReviewNote(root, id),
@@ -561,7 +628,16 @@ export class View {
       description: clean(i.description || "", 100000),
       acceptanceCriteria: clean(i.acceptance || "", 20000),
       plan,
-      review,
+      planning: planningFor(i),
+      review:
+        review ??
+        (waitingForDelivery(i)
+          ? clean(String(i.metadata.workgraph_last_verdict || ""))
+          : undefined),
+      workspace:
+        typeof i.metadata.workgraph_workspace_path === "string"
+          ? clean(i.metadata.workgraph_workspace_path)
+          : undefined,
       artifacts,
       executions: this.journal.executions(p, id),
     };

@@ -11,7 +11,12 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import WebSocket from "ws";
-import { findDatabase, closeAllStores, addComment } from "../store.ts";
+import {
+  findDatabase,
+  closeAllStores,
+  addComment,
+  listIssues,
+} from "../store.ts";
 import { coerceFile } from "../registry.ts";
 import { fileURLToPath } from "node:url";
 
@@ -812,6 +817,234 @@ exit 1
   });
 });
 
+function committed(repo: string) {
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, ...args], {
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_ALLOW_PROTOCOL: "file",
+      },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trimEnd();
+  fs.mkdirSync(repo, { recursive: true });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Example");
+  git("config", "user.email", "dev@example.com");
+  fs.writeFileSync(path.join(repo, "notes.txt"), "original\n");
+  git("add", "notes.txt");
+  git("commit", "-qm", "Base");
+  return git;
+}
+
+describe("manual delivery", () => {
+  // Real Git objects and a bare, file-only remote. The two network commands
+  // are redirected only in this test host. GitHub never receives a request.
+  async function result(fail = false) {
+    const git = committed(dir);
+    const bare = path.join(tmp.root, "remote");
+    git("init", "--bare", "-q", bare);
+    git("push", "-q", bare, "main");
+    git("remote", "add", "origin", "https://github.com/example/demo.git");
+    const baseCommit = git("rev-parse", "HEAD"),
+      baseTree = git("rev-parse", "HEAD^{tree}");
+    fs.writeFileSync(path.join(dir, "notes.txt"), "reviewed\n");
+    git("add", "notes.txt");
+    const tree = git("write-tree");
+    fs.writeFileSync(path.join(dir, "notes.txt"), "private draft\n");
+    git("add", "notes.txt");
+    const metadata = {
+      workgraph_lifecycle_version: 1,
+      workgraph_phase: "accepted",
+      workgraph_delivery: "manual",
+      workgraph_workflow_run_id: "run1",
+      workgraph_workflow_class: "reviewed",
+      workgraph_base_commit: baseCommit,
+      workgraph_base_tree: baseTree,
+      workgraph_result_tree: tree,
+      workgraph_accepted_tree: tree,
+      workgraph_last_verdict: "pass",
+    };
+    const change = seed(dir, {
+      status: "closed",
+      title: "Edit notes",
+      metadata,
+    });
+    const proof = {
+      workflowRunId: "run1",
+      baseTree,
+      tree,
+      verdict: { executionId: "review1" },
+      check: "passed",
+      gates: { "tree-binding": "pass", check: "pass", review: "pass" },
+    };
+    const stamp = (p: any) =>
+      addComment(dir, change, "workgraph-proof stamp " + JSON.stringify(p));
+    stamp(proof);
+    const legacy = seed(dir, {
+      status: "closed",
+      title: "Already done",
+      metadata: { ...metadata, workgraph_delivery: "" },
+    });
+    const log = path.join(tmp.root, "operations");
+    const binary = execFileSync("sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).trim();
+    fs.writeFileSync(
+      path.join(tmp.root, "git"),
+      `#!/usr/bin/env node
+const fs=require('fs'), cp=require('child_process');
+let args=process.argv.slice(2);
+if(["ls-remote","push"].includes(args[0])){
+  fs.appendFileSync(${JSON.stringify(log)},args[0]+"\\n");
+  args=args.map(x=>x==="https://github.com/example/demo.git"?${JSON.stringify(bare)}:x);
+}
+process.exit(cp.spawnSync(${JSON.stringify(binary)},args,{stdio:"inherit"}).status??1);
+`,
+      { mode: 0o700 },
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/usr/bin/env node
+const fs=require('fs'), cp=require('child_process');
+if(process.argv[2]!=="api")process.exit(1);
+fs.appendFileSync(${JSON.stringify(log)},"gh\\n");
+if(!process.argv.includes("POST") || !process.argv.includes("repos/example/demo/pulls") || !process.argv.includes("base=main") || ${fail})process.exit(1);
+const ref=process.argv.find(a=>a.startsWith("head=")).slice(5);
+const sha=cp.execFileSync(${JSON.stringify(binary)},["-C",${JSON.stringify(bare)},"rev-parse",ref],{encoding:"utf8"}).trim();
+console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",head:{ref,sha},base:{ref:"main"}}));
+`,
+      { mode: 0o700 },
+    );
+    await up(true, {
+      PWUI_TRIAGE: "0",
+      GIT_ALLOW_PROTOCOL: "file",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    });
+    const pathFor = "/projects/demo/issues/" + change;
+    const calls = () =>
+      fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [];
+    return { git, bare, change, legacy, pathFor, stamp, proof, calls };
+  }
+  const submit = (action: object, commandId = randomUUID()) =>
+    post({ hostId, commandId, action });
+  it("previews locally and publishes the exact reviewed tree once, only after confirmation", async () => {
+    const { git, bare, change, legacy, pathFor, calls } = await result();
+    const snapshot = await get("/work");
+    check("Snapshot", snapshot);
+    expect(
+      snapshot.issues.find((i: any) => i.target.issueId === legacy),
+    ).toBeUndefined();
+    const card = snapshot.issues.find((i: any) => i.target.issueId === change);
+    expect(card.attention.kind).toBe("verified");
+    expect(card.actions).toContain("deliver");
+    const diff = await get(pathFor + "/diff");
+    check("Diff", diff);
+    expect(diff.diff).toContain("+reviewed");
+    expect(diff.diff).not.toContain("private draft");
+    const preview = await get(pathFor + "/delivery");
+    check("DeliveryPlan", preview);
+    const a = preview.action;
+    expect(a).toMatchObject({
+      kind: "deliver",
+      repository: "example/demo",
+      baseBranch: "main",
+      target: card.target,
+    });
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: card.target,
+          instructions: "Please MAKE a PR!",
+        })
+      ).status,
+    ).toBe(409);
+    expect((await submit({ ...a, confirmed: false })).status).toBe(400);
+    for (const patch of [
+      { tree: a.baseCommit },
+      { branch: "main" },
+      { repository: "example/other" },
+      { title: "different" },
+    ])
+      expect((await submit({ ...a, ...patch })).status).toBe(409);
+    expect(calls()).toEqual([]);
+    const key = randomUUID();
+    const first = await submit(a, key);
+    expect(first.body).toMatchObject({
+      state: "applied",
+      summary: "https://github.com/example/demo/pull/7",
+    });
+    expect(await submit(a, key)).toEqual(first);
+    expect((await submit(a)).status).toBe(409);
+    expect(calls()).toEqual(["ls-remote", "push", "gh"]);
+    expect(git("-C", bare, "show", a.branch + ":notes.txt")).toBe("reviewed");
+    expect(git("-C", bare, "rev-parse", a.branch + "^")).toBe(a.baseCommit);
+    expect(git("-C", bare, "rev-parse", "main")).toBe(a.baseCommit);
+    expect(git("show", ":notes.txt")).toBe("private draft");
+    expect((await get(pathFor)).issue.actions).not.toContain("deliver");
+    expect(stored(dir, change).metadata.workgraph_delivery).toBe("published");
+  }, 15000);
+  it("cannot deliver a stale proof, a disabled review, a changed origin or an archived result", async () => {
+    const { pathFor, proof, stamp, git, calls } = await result();
+    const a = (await get(pathFor + "/delivery")).action;
+    for (const change of [
+      { workflowRunId: "stale" },
+      { tree: proof.baseTree },
+      { verdict: null },
+      { check: "failed" },
+      { gates: { ...proof.gates, review: "off" } },
+    ]) {
+      stamp({ ...proof, ...change });
+      expect((await submit(a)).status).toBe(409);
+    }
+    stamp(proof);
+    git(
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      "https://github.com/example/other.git",
+    );
+    expect((await submit(a)).status).toBe(409);
+    git(
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      "https://github.com/example/demo.git",
+    );
+    expect((await submit({ kind: "close", target: a.target })).status).toBe(
+      200,
+    );
+    expect((await submit(a)).status).toBe(409);
+    expect(calls()).toEqual([]);
+  }, 15000);
+  it("stops on a moved base or an occupied branch without overwriting either", async () => {
+    const { pathFor, git, bare, calls } = await result();
+    const a = (await get(pathFor + "/delivery")).action;
+    git("-C", bare, "branch", a.branch, "main");
+    expect((await submit(a)).body.message).toContain("already exists");
+    git("-C", bare, "update-ref", "-d", "refs/heads/main");
+    expect((await submit(a)).body.message).toContain("GitHub base differs");
+    expect(calls()).toEqual(["ls-remote", "ls-remote"]);
+  });
+  it("reports a partial publication as uncertain and never retries a push", async () => {
+    const { pathFor, calls } = await result(true);
+    const a = (await get(pathFor + "/delivery")).action,
+      key = randomUUID();
+    const first = await submit(a, key);
+    expect(first.body.receipt.state).toBe("unknown");
+    expect(first.body.message).toContain("Pushed " + a.branch);
+    expect(await submit(a, key)).toEqual(first);
+    expect((await submit(a)).status).toBe(409);
+    expect(calls()).toEqual(["ls-remote", "push", "gh"]);
+  });
+});
+
 describe("host tasks", () => {
   function mockPi() {
     fs.writeFileSync(
@@ -986,8 +1219,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
   it("matches only real local workspaces, protects the normal workflow and rejects changed plans", async () => {
     mockPi();
     const roots = [tmp.repo("one"), tmp.repo("two")];
-    for (const parent of roots)
-      execFileSync("git", ["init", "-q", path.join(parent, "widget")]);
+    for (const parent of roots) committed(path.join(parent, "widget"));
     fs.writeFileSync(
       path.join(tmp.root, "workspaces.json"),
       JSON.stringify({
@@ -1019,8 +1251,59 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     expect(
       (await submit({ ...first, paths: plans.choices[1].action.paths })).status,
     ).toBe(409);
-    expect((await submit({ ...first, mode: "workflow" })).status).toBe(409);
-    expect((await submit({ ...first, description: "go" })).status).toBe(200);
+    expect(first.mode).toBe("workflow");
+    expect(first.projectId).toBeUndefined();
+    expect(first.baseBranch).toBe("main");
+    expect(plans.choices[0].label).toContain(
+      "main @ " + first.baseCommit.slice(0, 8),
+    );
+    for (const patch of [
+      { mode: "standalone" },
+      { baseCommit: "a".repeat(40) },
+      { baseBranch: "other" },
+      { githubRepository: "org/other" },
+    ])
+      expect((await submit({ ...first, ...patch })).status).toBe(409);
+    const receipt = await submit({ ...first, description: "go" });
+    expect(receipt.status).toBe(200);
+    const task = await waitFor(receipt.body.results[0].issueId, "decision");
+    expect(task.issue.attention.summary).toContain("No check detected");
+    const answer = {
+      kind: "answer",
+      target: task.issue.target,
+      decisionId: task.issue.attention.decisionId,
+    };
+    for (const instructions of [
+      "yes",
+      "go ahead",
+      "/check one\ntwo",
+      "/check " + "a".repeat(1001),
+    ])
+      expect((await submit({ ...answer, instructions })).status).toBe(400);
+    const supplied = await submit({
+      ...answer,
+      instructions: "/check make test",
+    });
+    expect(supplied.status).toBe(200);
+    expect(
+      (await submit({ ...answer, instructions: "/check make test" })).status,
+    ).toBe(409);
+    // This fixture has no pi-workgraph installation. Its private store
+    // captures the original request, with the check on the issue only.
+    const failed = await waitFor(receipt.body.results[0].issueId, "failed");
+    expect(failed.issue.attention.summary).toContain(
+      "pi-workgraph is not installed",
+    );
+    const [item] = listIssues(task.workspace)!;
+    expect(item!.description).toBe("go");
+    expect(item!.metadata.workgraph_check).toBe("make test");
+    expect(fs.existsSync(path.join(first.paths[0], ".workgraph"))).toBe(false);
+    expect(fs.existsSync(path.join(task.workspace, "notes.txt"))).toBe(true);
+    expect(
+      execFileSync("git", ["-C", task.workspace, "remote"], {
+        encoding: "utf8",
+      }),
+    ).toBe("");
     const sub = (await preview({ paths: [dir] })).choices[0].action;
     expect(sub).toMatchObject({ projectId: "demo", mode: "workflow" });
     expect((await submit({ ...sub, mode: "standalone" })).status).toBe(409);

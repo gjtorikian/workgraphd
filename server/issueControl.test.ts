@@ -430,18 +430,11 @@ describe("a follow-up on a pull request card", () => {
     expect(issue.description).toContain(GITHUB_ACTIONS_RULE);
   });
 
-  // "Approve, merge, and thank the author" changes no code. The rule that
-  // keeps a merge for the delivery step must not also forbid that request to
-  // the one step its plan gives it to: the run stopped to ask which to obey.
-  it("lets the implementer act on GitHub when the plan changes no code", () => {
-    expect(GITHUB_ACTIONS_RULE).toMatch(
-      /When the plan changes code, they come last: the plan leaves them out, the delivery step \(the finalizer\) does them after the review has passed, and no earlier step does them\./,
+  it("reserves publication and approval for explicit operator commands", () => {
+    expect(GITHUB_ACTIONS_RULE).toContain("Do not push");
+    expect(GITHUB_ACTIONS_RULE).toContain(
+      "operator handles delivery separately",
     );
-    expect(GITHUB_ACTIONS_RULE).toMatch(
-      /When the plan changes no code, there is no new code to review: the plan gives them as its steps, and the implementer does them\./,
-    );
-    // No sentence forbids every step before delivery whatever the plan is.
-    expect(GITHUB_ACTIONS_RULE).not.toMatch(/No earlier step may/);
   });
 
   // This morning's case: a review found a bug, and the run that came next was

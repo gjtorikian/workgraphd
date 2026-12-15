@@ -149,24 +149,10 @@ export async function haltIssue(
   });
 }
 
-/**
- * Which step of a run does the things on GitHub that a request asks for.
- *
- * A run that changes code must not merge before its review: the delivery
- * step does the merge last. That rule alone stopped a request that changes
- * no code ("approve, merge, and thank the author"). The planner gave the
- * approval and the merge to the implementer, the rule told the implementer
- * to leave them, and the implementer stopped to ask. Such a run has no new
- * code to review, so its implementer does them.
- *
- * The names are pi-workgraph's, because its agents read them in their task
- * header.
- */
-export const GITHUB_ACTIONS_RULE = [
-  "A request may ask for things on GitHub: an approval, a merge, a comment, a wait for checks or reviewers. The plan decides which step does them.",
-  "When the plan changes code, they come last: the plan leaves them out, the delivery step (the finalizer) does them after the review has passed, and no earlier step does them.",
-  "When the plan changes no code, there is no new code to review: the plan gives them as its steps, and the implementer does them.",
-].join("\n");
+/** Follow-ups keep the same local boundary as a new implementation.
+ * A linked PR supplies context, never permission to update its branch. */
+export const GITHUB_ACTIONS_RULE =
+  "Keep changes local for checks and independent review. Do not push, publish a PR, approve, merge or post comments. The operator handles delivery separately.";
 
 /** How much of a review a follow-up carries. Its card keeps all of it. */
 const MAX_REVIEW_CHARS = 12_000;
@@ -234,11 +220,11 @@ export async function followUpIssue(
     // A review card's pull request was opened by someone else, so no step of
     // this workflow has its branch yet.
     pr && !branch && isReviewQueue(before)
-      ? "This pull request was opened outside this workflow. Fetch its branch and build on its latest commit, so the work can be pushed back to the same pull request."
+      ? "This pull request was opened outside this workflow. Fetch its branch and build on its latest commit, in the isolated workspace."
       : "",
     // Every step of a run reads this description, so it says which step
     // does the things on GitHub. See GITHUB_ACTIONS_RULE.
-    pr ? GITHUB_ACTIONS_RULE : "",
+    GITHUB_ACTIONS_RULE,
   ]
     .filter(Boolean)
     .join("\n");
@@ -248,7 +234,7 @@ export async function followUpIssue(
   const description = [
     "## Current follow-up request",
     instructionsForRun,
-    "Continue from the existing work. The request above is the task for this run; the original issue below describes earlier work. Preserve existing changes and use the linked pull request and branch when present. Do not create a replacement PR or merge it unless the request explicitly asks for that.",
+    "Continue from the existing work. The request above is the task for this run; the original issue below describes earlier work. Preserve existing changes and use the linked pull request and branch when present.",
     context,
     reviewed
       ? `## Findings of the review already done on this pull request\n\nThese are part of the task: deal with each one, by fixing it or by saying in your report why it does not need a fix.\n\n${reviewed}`
@@ -314,6 +300,7 @@ export async function followUpIssue(
           // A card that has run keeps the way it ran. One that has not (a
           // pull request card) runs the board's one way.
           workgraph_workflow_class: before.workflowClass ?? WORKFLOW_CLASS,
+          workgraph_delivery: "manual",
           workgraph_failure_fingerprint: "",
           workgraph_attempt: 0,
           workgraph_active_execution_id: "",
