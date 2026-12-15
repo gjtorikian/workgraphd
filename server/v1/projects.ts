@@ -7,9 +7,30 @@ import { resolveRepoRoot } from "../store.ts";
 import { projectIdFor } from "../registry.ts";
 import { HttpError } from "../httpError.ts";
 import { reviewInFlight } from "../../shared/review.ts";
-import { repository, type View } from "./view.ts";
+import type { View } from "./view.ts";
 import { clean, type Receipt } from "./journal.ts";
 
+export function repository(path: string) {
+  try {
+    const origin = execFileSync(
+      "git",
+      ["config", "--get", "remote.origin.url"],
+      {
+        cwd: path,
+        timeout: 2000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+    const m =
+      /^(?:(?:https?|ssh):\/\/(?:[^/]*@)?github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(
+        origin,
+      );
+    return m?.[1];
+  } catch {
+    return;
+  }
+}
 export function checkoutPath(input: string) {
   const root = input.startsWith("~/")
     ? path.join(os.homedir(), input.slice(2))

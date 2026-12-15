@@ -17,6 +17,23 @@ In a second terminal, use `workg doctor`, `workg inbox --all` and `workg rex ins
 
 Configuration defaults to `~/.config/workgraphd` and service state defaults to `~/.local/state/workgraphd`, respecting XDG directories. Override with WORKGRAPHD_CONFIG_DIR and WORKGRAPHD_STATE_DIR. The daemon creates profile.json, a local token, a stable host identity and a SQLite journal. Protect these directories. The profile contains the token path. Never copy credentials to a phone or a public repo. Configuration can include a private .env file. Preserve WORKGRAPH_STORE, PI_CODING_AGENT_DIR and the original Git and Pi settings.
 
+## Host tasks and subscriptions
+
+The active host resolves a free-form task through `POST /api/v1/task-plans`. The operator chooses an exact plan and submits it through the normal receipt API. A subscribed checkout uses the existing issue workflow. Standalone tasks are addressed as `tasks/ID` in the same Inbox. No synthetic repository is added. The command `workg subscriptions` shows only watched repositories.
+
+The default search roots are `~/Developer`, `~/src` and `~/code`. For local names, create `workspaces.json` beside the service profile. The resolver reads this file at preview time.
+
+```json
+{
+  "roots": ["~/Developer", "~/src"],
+  "aliases": {"example monorepo": "~/src/example"}
+}
+```
+
+Roots replace the defaults. A bounded search checks up to three directory levels, skipping symlinks, hidden folders and checkout contents. Exact aliases and explicit paths skip the model. For other requests a tool-free Pi invocation extracts repository names from the request. The host resolves local paths, returns choices for ambiguity and rechecks workspace identity before launching work.
+
+The host serializes standalone runs. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Standalone attempts time out after 30 minutes. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
+
 ## Test one real pull request
 
 Use this from any directory on the work host with Git, an authenticated `gh`, Pi and `workg` on PATH. The installed observer can stay running.

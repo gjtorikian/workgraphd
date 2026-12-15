@@ -2,9 +2,10 @@ import { timingSafeEqual } from "node:crypto";
 import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
+import { planTasks, TASKS, type PlanRequest } from "./taskPlan.ts";
 import { discover } from "./discover.ts";
 import { allCommands, View } from "./view.ts";
-import type { Commands } from "./commands.ts";
+import { validator, type Commands } from "./commands.ts";
 import { clean, type Change } from "./journal.ts";
 import { HttpError } from "../httpError.ts";
 type Profile = { token: string; hostId: string; instanceId: string };
@@ -116,6 +117,7 @@ export function api(app: Express, v: View, c: Commands) {
       slackLastSeen,
       capabilities: [
         "changes",
+        ...(v.tasks ? ["host-tasks"] : []),
         "history",
         "review-targets",
         "slack-last-seen",
@@ -130,7 +132,7 @@ export function api(app: Express, v: View, c: Commands) {
             ...(v.reviewSession.allowMerge ? ["merge"] : []),
           ]
         : v.active
-          ? allCommands
+          ? allCommands.filter((name) => name !== "run" || !!v.tasks)
           : [],
     }),
   );
@@ -148,14 +150,62 @@ export function api(app: Express, v: View, c: Commands) {
       throw new HttpError(400, "Invalid discovery filter.");
     res.json(await discover(v, kind));
   });
+  const validPlan = validator("PlanRequest");
+  r.post("/task-plans", async (req, res) => {
+    if (!v.tasks) throw new HttpError(403, "Host tasks unavailable.");
+    if (
+      !validPlan(req.body) ||
+      (req.body as { hostId: string }).hostId !== v.hostId
+    )
+      throw new HttpError(400, "Invalid task request or wrong host.");
+    const request = req.body as PlanRequest;
+    const pr =
+      !request.scratch &&
+      !request.paths?.length &&
+      !request.after?.length &&
+      /^(?:review\s+)?(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)$/i.exec(
+        request.description.trim(),
+      );
+    if (pr) {
+      const matches = await v.targets({ url: pr[1] });
+      if (matches.length !== 1)
+        throw new HttpError(409, "Choose one open pull request.");
+      const row = matches[0]!;
+      return void res.json({
+        hostId,
+        choices: [
+          {
+            label:
+              row.projectId === TASKS
+                ? "Private patch review"
+                : "Private project review",
+            location: row.url + " · " + row.headSha.slice(0, 8),
+            action: { ...row, kind: "review" },
+          },
+        ],
+      });
+    }
+    res.json({ hostId, choices: await planTasks(v.registry, request) });
+  });
   r.get("/projects/:p/issues/:i", (req, res) =>
-    res.json(v.detail(req.params.p, req.params.i)),
+    res.json(
+      req.params.p === TASKS && v.tasks
+        ? v.tasks.detail(req.params.i)
+        : v.detail(req.params.p, req.params.i),
+    ),
   );
   r.get("/projects/:p/issues/:i/timeline", (req, res) => {
     const { p, i } = req.params;
-    v.raw(p, i);
+    if (p !== TASKS || !v.tasks) v.raw(p, i);
     const start = integer(req.query.cursor, 0, Number.MAX_SAFE_INTEGER, 0),
       limit = integer(req.query.limit, 1, 500, 100);
+    if (p === TASKS && v.tasks) {
+      const rows = v.tasks.timeline(i);
+      return void res.json({
+        entries: rows.slice(start, start + limit),
+        nextCursor: start + limit < rows.length ? start + limit : undefined,
+      });
+    }
     const all = v.history(p, i);
     const entries = all.slice(start, start + limit).map((e) => ({
       at: e.at,

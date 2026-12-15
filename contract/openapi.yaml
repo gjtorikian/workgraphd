@@ -19,6 +19,22 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Meta' }
         default: { $ref: '#/components/responses/Error' }
+  /task-plans:
+    post:
+      operationId: planTasks
+      summary: Resolve a task to local workspaces without starting it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanRequest' }
+      responses:
+        '200':
+          description: Candidate workspaces and exact actions for human selection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskPlans' }
+        default: { $ref: '#/components/responses/Error' }
   /discover:
     get:
       operationId: discover
@@ -361,6 +377,13 @@ components:
             state: { type: string, enum: [OPEN, CLOSED, MERGED, UNKNOWN] }
             headSha: { $ref: '#/components/schemas/Sha' }
         current: { $ref: '#/components/schemas/Execution' }
+        task:
+          type: object
+          properties:
+            mode: { enum: [inspect, standalone] }
+            state: { enum: [queued, working, decision, delivered, failed, halted, interrupted] }
+            paths: { $ref: '#/components/schemas/Paths' }
+            after: { $ref: '#/components/schemas/Prerequisites' }
         unconfirmedHalt: { type: boolean }
         leaseExpiresAt: { $ref: '#/components/schemas/Time' }
     Attention:
@@ -389,6 +412,9 @@ components:
         acceptanceCriteria: { type: string }
         plan: { type: string }
         review: { type: string }
+        workspace: { type: string }
+        result: { type: string }
+        turns: { type: array, items: { type: object } }
         executions: { type: array, items: { $ref: '#/components/schemas/Execution' } }
         artifacts: { type: array, items: { $ref: '#/components/schemas/Artifact' } }
     Artifact:
@@ -488,6 +514,57 @@ components:
             - { $ref: '#/components/schemas/Coordinator' }
             - { $ref: '#/components/schemas/ProjectAdd' }
             - { $ref: '#/components/schemas/ProjectRemove' }
+            - { $ref: '#/components/schemas/Run' }
+    Paths:
+      type: array
+      maxItems: 6
+      uniqueItems: true
+      items: { type: string, minLength: 1, maxLength: 4096 }
+    Prerequisites:
+      type: array
+      maxItems: 10
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/Id' }
+    PlanRequest:
+      type: object
+      additionalProperties: false
+      required: [hostId, description]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        description: { $ref: '#/components/schemas/Text' }
+        paths: { $ref: '#/components/schemas/Paths' }
+        after: { $ref: '#/components/schemas/Prerequisites' }
+        scratch: { type: boolean }
+        readOnly: { type: boolean }
+    TaskPlans:
+      type: object
+      required: [hostId, choices]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        choices:
+          type: array
+          items:
+            type: object
+            required: [label, location, action]
+            properties:
+              label: { type: string }
+              location: { type: string }
+              action:
+                oneOf:
+                  - { $ref: '#/components/schemas/Run' }
+                  - { $ref: '#/components/schemas/Review' }
+    Run:
+      type: object
+      additionalProperties: false
+      required: [kind, description, mode, paths, workspaceVersion]
+      properties:
+        kind: { const: run }
+        description: { $ref: '#/components/schemas/Text' }
+        mode: { enum: [workflow, inspect, standalone] }
+        paths: { $ref: '#/components/schemas/Paths' }
+        projectId: { $ref: '#/components/schemas/Id' }
+        workspaceVersion: { $ref: '#/components/schemas/Id' }
+        after: { $ref: '#/components/schemas/Prerequisites' }
     ProjectAdd:
       type: object
       additionalProperties: false

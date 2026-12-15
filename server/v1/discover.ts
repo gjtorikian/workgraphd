@@ -1,7 +1,8 @@
 import { searchRequests } from "../github.ts";
 import { HttpError } from "../httpError.ts";
 import { clean } from "./journal.ts";
-import { repository, type View } from "./view.ts";
+import { repository } from "./projects.ts";
+import type { View } from "./view.ts";
 
 type Kind = "reviews" | "assigned";
 type Item = {

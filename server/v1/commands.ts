@@ -23,6 +23,7 @@ import type { RunManager } from "../runs.ts";
 import type { Reviewer } from "../reviewer.ts";
 import { latestReviewNote } from "../reviewNotes.ts";
 import type { PrReviewStep } from "../../shared/steps.ts";
+import { bind, TASKS, type RunAction } from "./taskPlan.ts";
 import { projectIdFor } from "../registry.ts";
 import { checkoutPath, register, unregister } from "./projects.ts";
 import { View, planAt } from "./view.ts";
@@ -118,7 +119,9 @@ export class Commands {
       return this.lookup(commandId);
     }
     const root = a.kind === "project-add" ? checkoutPath(a.path!) : undefined;
-    const p = root ? projectIdFor(root) : (a.projectId ?? a.target!.projectId);
+    const p = root
+      ? projectIdFor(root)
+      : (a.projectId ?? a.target?.projectId ?? TASKS);
     const scope = hash(p, a.url ?? a.target?.issueId ?? a.kind);
     const receipt: Receipt = {
       hostId,
@@ -134,7 +137,47 @@ export class Commands {
       try {
         if (j.unknown().some((u) => u.scope === scope))
           conflict("Inspect unresolved command");
-        if (root || a.kind === "project-remove") {
+        if (a.kind === "run") {
+          const run = a as RunAction;
+          if (!this.view.tasks)
+            throw new HttpError(403, "Host tasks unavailable.");
+          if (p === TASKS) this.view.tasks.submit(run, receipt);
+          else {
+            const check = () => {
+              const fresh = bind(this.view.registry, {
+                ...run,
+                readOnly: run.mode === "inspect",
+              });
+              if (
+                !fresh.projectId ||
+                fresh.projectId !== p ||
+                hash(fresh) !== hash(run)
+              )
+                conflict("Workspace changed. Preview again.");
+            };
+            check();
+            await this.perform(
+              { kind: "create", projectId: p, description: run.description },
+              p,
+              receipt,
+              () => {},
+              check,
+            );
+          }
+        } else if (p === TASKS && this.view.tasks) {
+          if (a.kind === "review" && !a.target) {
+            const matches = await this.view.targets({ url: a.url });
+            const match = matches[0];
+            if (
+              matches.length !== 1 ||
+              !match ||
+              match.projectId !== TASKS ||
+              match.headSha !== a.headSha
+            )
+              conflict("PR or workspace changed. Preview again.");
+            this.view.tasks.review(match.url, match.headSha, receipt);
+          } else this.view.tasks.submit(a, receipt);
+        } else if (root || a.kind === "project-remove") {
           await withIssueControl(
             "workgraphd-registry",
             "membership",
@@ -226,6 +269,7 @@ export class Commands {
     p: string,
     r: Receipt,
     external: (pending?: boolean) => void,
+    verify?: () => void,
   ) {
     const v = this.view,
       entry = v.entry(p),
@@ -255,6 +299,7 @@ export class Commands {
           { key: "new", repo: entry.name, title, description },
         ])
       ).get("new");
+      verify?.();
       const issue = createStarted(
         cwd,
         {

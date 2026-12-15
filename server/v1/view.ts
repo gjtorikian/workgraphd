@@ -1,4 +1,7 @@
-import { execFileSync, execFile } from "node:child_process";
+import { TASKS } from "./taskPlan.ts";
+import type { Tasks } from "./tasks.ts";
+import { repository } from "./projects.ts";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { attentionFor, nextStep } from "../../shared/attention.ts";
 import { columnForIssue, isMerged } from "../../shared/columns.ts";
@@ -29,6 +32,7 @@ import { hash, clean, Journal } from "./journal.ts";
 
 const exec = promisify(execFile);
 export const allCommands = [
+  "run",
   "create",
   "import",
   "review",
@@ -47,27 +51,6 @@ export const allCommands = [
   "project-add",
   "project-remove",
 ];
-export function repository(path: string) {
-  try {
-    const origin = execFileSync(
-      "git",
-      ["config", "--get", "remote.origin.url"],
-      {
-        cwd: path,
-        timeout: 2000,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    ).trim();
-    const m =
-      /^(?:(?:https?|ssh):\/\/(?:[^/]*@)?github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(
-        origin,
-      );
-    return m?.[1];
-  } catch {
-    return;
-  }
-}
 export function planAt(path: string, id: string) {
   const last = listComments(path, id)
     .filter((c) => c.text.startsWith("workgraph-plan plan "))
@@ -152,6 +135,7 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
   return a;
 }
 export class View {
+  tasks?: Tasks;
   repos = new Map<string, string>();
   registrations = new Map<string, string>();
   artifacts = new Map<
@@ -432,7 +416,7 @@ export class View {
     const stale = new Set(
       projects.filter((r) => r.stale).map((r) => r.projectId),
     );
-    const issues = work.issues
+    const repoIssues = work.issues
       .map((i) =>
         this.card(
           i.projectId,
@@ -443,6 +427,7 @@ export class View {
         ),
       )
       .filter((i) => all || i.displayState !== "done" || i.attention);
+    const issues = [...repoIssues, ...(this.tasks?.cards(all) ?? [])];
     const rank = (i: (typeof issues)[number]) =>
       i.attention?.kind === "decision"
         ? 0
@@ -601,6 +586,22 @@ export class View {
         "Provide an exact PR URL or headRepository and branch",
       );
     const results = [];
+    if (
+      ref &&
+      this.tasks &&
+      !q.projectId &&
+      ![...this.repos.values()].some(
+        (repo) => repo.toLowerCase() === ref.repository.toLowerCase(),
+      )
+    ) {
+      const pulls = await openPulls(
+        process.env.WORKGRAPHD_STATE_DIR!,
+        ref.repository,
+        ref.url,
+      );
+      for (const pr of pulls)
+        results.push({ projectId: TASKS, url: pr.url, headSha: pr.headSha });
+    }
     for (const [p, repo] of this.repos) {
       if (
         (q.projectId && p !== q.projectId) ||

@@ -6,6 +6,8 @@
  */
 // MUST stay first: everything below may read process.env at import time.
 import { profile, release, validate, insideSandbox } from "./admin.ts";
+import { Tasks } from "./v1/tasks.ts";
+import { TASKS } from "./v1/taskPlan.ts";
 import { Journal } from "./v1/journal.ts";
 import { Observer } from "./v1/observer.ts";
 import { View } from "./v1/view.ts";
@@ -378,6 +380,8 @@ async function main(): Promise<void> {
   if (registry.list().length !== data.projects.length)
     throw Error("Registry changed during startup");
   view.init();
+  if (active && !reviewSession && !registry.get(TASKS))
+    view.tasks = new Tasks(journal, registry);
   identity.bind();
   if (active && !reviewSession) {
     // A review that was queued or running when the last server stopped is not
@@ -402,6 +406,7 @@ async function main(): Promise<void> {
     autoReview.start();
     pullRequestPoller.start();
   }
+  view.tasks?.start();
   transportV1.ready();
   setInterval(() => journal.observe(() => journal.prune()), 600_000).unref();
   let last = Date.now();
@@ -421,6 +426,7 @@ async function shutdown() {
   draining = true;
   automating = false;
   transportV1.stop();
+  view.tasks?.stop();
   http.close();
   autoRun.stop();
   autoReview.stop();

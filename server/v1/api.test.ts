@@ -811,3 +811,305 @@ exit 1
     expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
   });
 });
+
+describe("host tasks", () => {
+  function mockPi() {
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+case " $* " in
+ *" --no-tools "*) echo '{"names":["widget"],"readOnly":false}'; exit 0;;
+ *" --mode json "*) ;;
+ *) exit 1;;
+esac
+input=$(cat)
+echo '{"type":"tool_execution_start","toolCallId":"c","toolName":"read","args":{"path":"notes"}}'
+echo '{"type":"tool_execution_end","toolCallId":"c","toolName":"read","result":{"content":[{"type":"text","text":"ok"}]}}'
+case "$input" in
+ *'"current":"wait"'*) sleep 60; exit 1;;
+ *'"current":"question"'*) text="WORKGRAPH_QUESTION: Which version?";;
+ *'"current":"fail"'*) exit 1;;
+ *'"current":"next"'*) case "$input" in *"Answer received"*) text="Used prerequisite";; *) exit 1;; esac;;
+ *) text="Answer received";;
+esac
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private-block"},{"type":"text","text":"'"$text"'"}]}}'
+`,
+    );
+  }
+  const preview = async (data: object) => {
+    const res = await fetch(base + "/task-plans", {
+      headers,
+      method: "POST",
+      body: JSON.stringify({ hostId, description: "question", ...data }),
+    });
+    const body: any = await res.json();
+    if (res.ok) check("TaskPlans", body);
+    return body;
+  };
+  const submit = (action: object, commandId = randomUUID()) =>
+    post({ hostId, commandId, action });
+  const waitFor = async (id: string, state: string) => {
+    for (let i = 0; i < 80; i++) {
+      const item = await get("/projects/tasks/issues/" + id);
+      if (item.issue?.task?.state === state) {
+        check("Detail", item);
+        return item;
+      }
+      await wait(30);
+    }
+    throw Error("Task never became " + state);
+  };
+  it("records private results, decisions, dependencies, follow-ups and tool events across restart", async () => {
+    mockPi();
+    await up(true);
+    const p = await preview({ scratch: true });
+    expect(p.choices[0].action.paths).toEqual([]);
+    const key = randomUUID();
+    const accepted = await submit(p.choices[0].action, key);
+    expect(accepted.status).toBe(200);
+    expect(await submit(p.choices[0].action, key)).toEqual(accepted);
+    const id = accepted.body.results[0].issueId;
+    const q = await waitFor(id, "decision");
+    expect(q.result).toBe("Which version?");
+    const snapshot = await get("/work");
+    check("Snapshot", snapshot);
+    expect(snapshot.projects.map((p: any) => p.projectId)).toEqual(["demo"]);
+    expect(snapshot.issues.some((x: any) => x.target.issueId === id)).toBe(
+      true,
+    );
+    const dep = await preview({
+      scratch: true,
+      description: "next",
+      after: [id],
+    });
+    const dependent = (await submit(dep.choices[0].action)).body.results[0]
+      .issueId;
+    await waitFor(dependent, "queued");
+    const reply = {
+      kind: "answer",
+      target: q.issue.target,
+      decisionId: q.issue.attention.decisionId,
+      instructions: "v2",
+    };
+    expect((await submit({ ...reply, decisionId: "wrong" })).status).toBe(409);
+    expect((await submit(reply)).status).toBe(200);
+    expect((await submit(reply)).status).toBe(409);
+    const done = await waitFor(id, "delivered");
+    expect((await waitFor(dependent, "delivered")).result).toBe(
+      "Used prerequisite",
+    );
+    expect(done.executions.length).toBe(2);
+    const page = await get("/traces/" + done.executions[0].traceId + "/events");
+    check("EventPage", page);
+    expect(JSON.stringify(page)).not.toContain("private-block");
+    expect(
+      page.events.some((e: any) => e.tool === "read" && e.kind === "tool-end"),
+    ).toBe(true);
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: done.issue.target,
+          instructions: "another",
+        })
+      ).status,
+    ).toBe(200);
+    const revised = await waitFor(id, "delivered");
+    expect(revised.turns).toHaveLength(3);
+    expect(
+      (await submit({ kind: "close", target: revised.issue.target })).status,
+    ).toBe(200);
+    await stop();
+    await up(true);
+    expect(
+      (await get("/work")).issues.some((x: any) => x.target.issueId === id),
+    ).toBe(false);
+    expect(
+      (await get("/work?include=all")).issues.some(
+        (x: any) => x.target.issueId === id,
+      ),
+    ).toBe(true);
+    expect(
+      (await get("/projects/tasks/issues/" + id + "/timeline")).entries,
+    ).toHaveLength(3);
+    expect((await waitFor(id, "delivered")).result).toBe("Answer received");
+  });
+  it("archives a question without leaving an answer action", async () => {
+    mockPi();
+    await up(true);
+    const plan = (await preview({ scratch: true })).choices[0].action;
+    const id = (await submit(plan)).body.results[0].issueId;
+    const question = await waitFor(id, "decision");
+    expect(
+      (await submit({ kind: "close", target: question.issue.target })).status,
+    ).toBe(200);
+    const closed = (await waitFor(id, "decision")).issue;
+    expect(closed.attention).toBeUndefined();
+    expect(closed.actions).toEqual(["follow-up"]);
+    expect(
+      (
+        await submit({
+          kind: "answer",
+          target: closed.target,
+          decisionId: question.issue.attention.decisionId,
+          instructions: "v2",
+        })
+      ).status,
+    ).toBe(409);
+  });
+  it("routes a subscribed checkout into its existing project workflow", async () => {
+    await up(true, { PWUI_TRIAGE: "0" });
+    const project = (await get("/work")).projects[0];
+    expect(
+      (
+        await submit({
+          kind: "stop-coordinator",
+          projectId: "demo",
+          version: project.version,
+        })
+      ).body.state,
+    ).toBe("applied");
+    const plan = (
+      await preview({ paths: [dir], description: "Fix the flaky test" })
+    ).choices[0].action;
+    const receipt = await submit(plan);
+    expect(receipt.body.state).toBe("applied");
+    expect(receipt.body.results).toMatchObject([
+      { projectId: "demo", outcome: "ready" },
+    ]);
+    const item = (await get("/work")).issues.find(
+      (i: any) => i.target.issueId === receipt.body.results[0].issueId,
+    );
+    expect(item.title).toBe("Fix the flaky test");
+    expect(item.task).toBeUndefined();
+  });
+  it("matches only real local workspaces, protects the normal workflow and rejects changed plans", async () => {
+    mockPi();
+    const roots = [tmp.repo("one"), tmp.repo("two")];
+    for (const parent of roots)
+      execFileSync("git", ["init", "-q", path.join(parent, "widget")]);
+    fs.writeFileSync(
+      path.join(tmp.root, "workspaces.json"),
+      JSON.stringify({
+        roots,
+        aliases: { "example monorepo": path.join(roots[0]!, "widget") },
+      }),
+    );
+    await up(true);
+    const plans = await preview({ description: "work in widget" });
+    expect(plans.choices).toHaveLength(2);
+    const first = plans.choices[0].action;
+    const alias = await preview({
+      description: "for Example monorepo do something",
+    });
+    expect(alias.choices[0].action.paths).toEqual(first.paths);
+    const comparison = await preview({
+      description: "Compare the Example monorepo with Demo",
+    });
+    expect(comparison.choices).toHaveLength(1);
+    expect(comparison.choices[0].action).toMatchObject({
+      mode: "inspect",
+      paths: [first.paths[0], dir],
+    });
+    expect((await preview({ paths: [process.cwd()] })).code).toBe("forbidden");
+    const combined = await preview({
+      paths: plans.choices.flatMap((c: any) => c.action.paths),
+    });
+    expect(combined.choices[0].action.mode).toBe("inspect");
+    expect(
+      (await submit({ ...first, paths: plans.choices[1].action.paths })).status,
+    ).toBe(409);
+    expect((await submit({ ...first, mode: "workflow" })).status).toBe(409);
+    expect((await submit({ ...first, description: "go" })).status).toBe(200);
+    const sub = (await preview({ paths: [dir] })).choices[0].action;
+    expect(sub).toMatchObject({ projectId: "demo", mode: "workflow" });
+    expect((await submit({ ...sub, mode: "standalone" })).status).toBe(409);
+    expect((await submit({ ...sub, projectId: undefined })).status).toBe(409);
+    expect((await get("/work")).projects).toHaveLength(1);
+    expect(
+      (await submit({ kind: "project-add", path: first.paths[0] })).status,
+    ).toBe(200);
+    expect((await submit(first)).status).toBe(409);
+  });
+  it("halts attempts and keeps interrupted work from replaying", async () => {
+    mockPi();
+    await up(true);
+    const plan = (await preview({ scratch: true, description: "wait" }))
+      .choices[0].action;
+    const id = (await submit(plan)).body.results[0].issueId;
+    const running = await waitFor(id, "working");
+    expect(
+      (await submit({ kind: "halt", target: running.issue.target })).status,
+    ).toBe(200);
+    const halted = await waitFor(id, "halted");
+    expect(
+      (await submit({ kind: "resume", target: halted.issue.target })).status,
+    ).toBe(200);
+    await waitFor(id, "working");
+    await stop();
+    await up(true);
+    const recovered = await waitFor(id, "interrupted");
+    expect(recovered.executions).toHaveLength(2);
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: recovered.issue.target,
+          instructions: "fail",
+        })
+      ).status,
+    ).toBe(200);
+    const failed = await waitFor(id, "failed");
+    expect(failed.issue.actions).toContain("resume");
+  });
+  it("pins unsubscribed PRs, checks the head again and gives the patch reviewer no tools", async () => {
+    const url = "https://github.com/example/new/pull/17",
+      head = "b".repeat(40);
+    const gh = path.join(tmp.root, "gh");
+    const setup = (sha: string) =>
+      fs.writeFileSync(
+        gh,
+        `#!/bin/sh
+case "$1 $2" in
+ "pr view") echo '{"url":"${url}","state":"OPEN","headRefOid":"${sha}"}' ;;
+ "pr diff") echo 'test_patch_contents' ;;
+ *) exit 1 ;;
+esac
+`,
+      );
+    setup(head);
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+case " $* " in *" --no-tools "*) ;; *) exit 1;; esac
+grep -q test_patch_contents || exit 1
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Reviewed"}]}}'
+`,
+    );
+    await up(true);
+    const plans = await preview({ description: "Review " + url });
+    expect(plans.choices[0].action).toEqual({
+      kind: "review",
+      projectId: "tasks",
+      url,
+      headSha: head,
+    });
+    const review = plans.choices[0].action;
+    setup("c".repeat(40));
+    expect((await submit(review)).status).toBe(409);
+    setup(head);
+    const response = await submit(review);
+    expect(response.status).toBe(200);
+    const detail = await waitFor(response.body.results[0].issueId, "delivered");
+    expect(detail.result).toBe("Reviewed");
+    expect(detail.issue.actions).not.toContain("merge");
+    expect(JSON.stringify(detail)).not.toContain("test_patch_contents");
+    expect((await get("/work")).projects).toHaveLength(1);
+  });
+  it("refuses previews and run commands on observers", async () => {
+    await up();
+    expect((await preview({})).code).toBe("forbidden");
+    expect((await submit({ kind: "run" })).status).toBe(403);
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+  });
+});
