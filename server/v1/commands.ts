@@ -35,6 +35,7 @@ import { bind, TASKS, type RunAction } from "./taskPlan.ts";
 import { projectIdFor } from "../registry.ts";
 import { checkoutPath, register, unregister } from "./projects.ts";
 import { changeWorkspace } from "./workspaces.ts";
+import { unresolved, verifyMerge, resolveVerified } from "./reconcile.ts";
 import { View, planAt } from "./view.ts";
 import { clean, hash, type Receipt, type Target } from "./journal.ts";
 export const schemas = parse(
@@ -53,6 +54,7 @@ export const validator = (name: string) =>
 const valid = validator("Command");
 interface Action {
   kind: string;
+  receiptId?: string;
   name?: string;
   workspaceVersion?: string;
   target?: Target;
@@ -133,7 +135,7 @@ export class Commands {
     const p = root
       ? projectIdFor(root)
       : (a.projectId ?? a.target?.projectId ?? TASKS);
-    const scope = hash(p, a.url ?? a.target?.issueId ?? a.kind);
+    const scope = hash(p, a.url ?? a.target?.issueId ?? a.receiptId ?? a.kind);
     const receipt: Receipt = {
       hostId,
       commandId,
@@ -165,7 +167,28 @@ export class Commands {
           conflict(
             'Use "make a PR" on its own once the change is verified. Workgraph tracks checks after publication. This request started nothing.',
           );
-        if (a.kind === "workspace-add" || a.kind === "workspace-remove") {
+        if (a.kind === "reconcile") {
+          const record = unresolved(j.db, a.receiptId!, hostId);
+          const v = this.view;
+          const result = await verifyMerge(
+            process.env.WORKGRAPHD_STATE_DIR!,
+            record,
+            v.snapshot(true).issues,
+          );
+          await v.cache.save([result.status]);
+          v.store.pullRequestsChanged(result.target.projectId);
+          resolveVerified(j.db, record, result.evidence);
+          receipt.summary =
+            result.summary + ". Notice cleared. No GitHub changes.";
+          receipt.results.push({
+            projectId: result.target.projectId,
+            issueId: result.target.issueId,
+            outcome: "reconciled",
+          });
+        } else if (
+          a.kind === "workspace-add" ||
+          a.kind === "workspace-remove"
+        ) {
           if (!this.view.tasks)
             throw new HttpError(403, "Named workspaces unavailable.");
           const adding = a.kind === "workspace-add";
@@ -594,24 +617,38 @@ export class Commands {
         )
           conflict("Review a current PR head before merging");
         guard();
-        if (!v.reviewSession) external();
+        const hooks = {
+          beforeWrite: () => {
+            guard();
+            external();
+          },
+          onApproved: () => {
+            result("approved", id);
+            external(false);
+          },
+        };
+        v.journal.pinMerge(r, {
+          projectId: p,
+          issueId: id,
+          url,
+          headSha: a.headSha!,
+        });
         const outcome = await mergeGithubPullRequest(
           cwd,
           url,
           a.headSha,
-          v.reviewSession
-            ? {
-                beforeWrite: () => {
-                  guard();
-                  external();
-                },
-                onApproved: () => {
-                  result("approved", id);
-                  external(false);
-                },
-              }
-            : undefined,
-        );
+          v.reviewSession ? hooks : undefined,
+          hooks,
+        ).catch((error) => {
+          if (
+            error instanceof HttpError &&
+            /is not mergeable: the base branch policy prohibits the merge\.?$/i.test(
+              error.message,
+            )
+          )
+            external(false);
+          throw error;
+        });
         const status = await fetchGithubPullRequest(cwd, url);
         await v.cache.save([status]);
         v.store.pullRequestsChanged(p);
@@ -628,7 +665,6 @@ export class Commands {
             }),
           uiActor(),
         );
-        if (outcome.approved && !v.reviewSession) result("approved", id);
         result(state, id);
         return;
       }

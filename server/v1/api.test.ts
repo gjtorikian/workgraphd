@@ -992,6 +992,127 @@ echo '{"type":"message_end","message":{"role":"assistant","model":"fake","conten
   15000,
 );
 
+it("reports an approval before a policy refusal, and reconciles a lost reply without another GitHub write", async () => {
+  const url = "https://github.com/example/demo/pull/91",
+    headSha = "a".repeat(40);
+  const issueId = seed(dir, {
+    title: "Approval",
+    metadata: {
+      pwui_source_url: url,
+      pwui_review_queue: "1",
+      pwui_review_state: "done",
+      workgraphd_review_head: headSha,
+    },
+  });
+  const file = (name: string) => path.join(tmp.root, name);
+  const pr = (overrides = {}) =>
+    fs.writeFileSync(
+      file("result.json"),
+      JSON.stringify({
+        url,
+        headRefOid: headSha,
+        state: "OPEN",
+        isDraft: false,
+        reviewDecision: "REVIEW_REQUIRED",
+        ...overrides,
+      }),
+    );
+  pr();
+  const refusal =
+    "Pull request example/demo#91 is not mergeable: the base branch policy prohibits the merge.";
+  fs.writeFileSync(
+    file("gh"),
+    [
+      "#!/bin/sh",
+      "cd '" + tmp.root + "'",
+      'case "$1 $2" in',
+      ' "pr view") cat result.json ;;',
+      ' "repo view") echo \'{"squashMergeAllowed":true}\' ;;',
+      ' "api repos/example/demo/pulls/91/reviews") echo approval >> mutations ;;',
+      " \"pr merge\") echo merge >> mutations; if [ -f lost ]; then echo 'Connection lost' >&2; else echo '" +
+        refusal +
+        "' >&2; fi; exit 1 ;;",
+      " *) exit 1 ;;",
+      "esac",
+    ].join("\n"),
+  );
+  await up(true, { PWUI_GH_POLL_MS: "0" });
+  const card = async () =>
+    (await get("/work?include=all")).issues.find(
+      (i: any) => i.target.issueId === issueId,
+    );
+  const merge = async () =>
+    post({
+      hostId,
+      commandId: randomUUID(),
+      action: {
+        kind: "merge",
+        target: (await card()).target,
+        headSha,
+        confirmed: true,
+      },
+    });
+  const refused = await merge();
+  expect(refused.body.receipt?.state, JSON.stringify(refused.body)).toBe(
+    "partial",
+  );
+  expect(refused.body.receipt.summary).toMatch(
+    /Approved on GitHub.*base branch policy/,
+  );
+  expect(refused.body.receipt.results[0].outcome).toBe("approved");
+  expect((await get("/work")).notices).toEqual([]);
+  pr({ reviewDecision: "APPROVED" });
+  fs.writeFileSync(file("lost"), "");
+  const lost = await merge();
+  const receipt = lost.body.receipt;
+  expect(receipt.state).toBe("unknown");
+  const receiptId = receipt.commandId;
+  expect(receipt.mergeTarget).toEqual({
+    projectId: "demo",
+    issueId,
+    url,
+    headSha,
+  });
+  const snapshot = await get("/work");
+  check("Snapshot", snapshot);
+  expect(snapshot.notices).toHaveLength(1);
+  expect(snapshot.notices[0]).toMatchObject({
+    noticeId: receiptId,
+    canReconcile: true,
+    projectId: "demo",
+  });
+  expect(snapshot.notices[0].summary).toContain("Connection lost");
+  const reconcile = () => ({
+    hostId,
+    commandId: randomUUID(),
+    action: { kind: "reconcile", receiptId },
+  });
+  expect((await post(reconcile())).status).toBe(409);
+  pr({
+    state: "MERGED",
+    mergedAt: new Date().toISOString(),
+    headRefOid: "c".repeat(40),
+  });
+  expect((await post(reconcile())).status).toBe(409);
+  expect((await get("/work")).notices).toHaveLength(1);
+  pr({ state: "MERGED", mergedAt: new Date().toISOString() });
+  const req = reconcile(),
+    reply = await post(req);
+  expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+  expect(reply.body.summary).toContain("example/demo#91 · merged");
+  expect(await post(req)).toEqual(reply);
+  expect((await post(reconcile())).status).toBe(409);
+  expect((await get("/work")).notices).toEqual([]);
+  expect((await card()).pullRequest.state).toBe("MERGED");
+  const saved = await get("/commands/" + receiptId);
+  check("Receipt", saved);
+  expect(saved).toMatchObject(receipt);
+  expect(saved.resolution).toContain(headSha);
+  expect(fs.readFileSync(file("mutations"), "utf8").trim().split("\n")).toEqual(
+    ["approval", "merge", "merge"],
+  );
+}, 15000);
+
 it("refreshes only linked PRs, detects a changed head and keeps repeated observations quiet", async () => {
   const url = "https://github.com/example/demo/pull/91";
   const original = "a".repeat(40),

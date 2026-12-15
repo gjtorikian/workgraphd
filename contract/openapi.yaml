@@ -589,6 +589,7 @@ components:
       required: [noticeId, kind, summary]
       properties:
         noticeId: { $ref: '#/components/schemas/Id' }
+        canReconcile: { type: boolean, description: A read-only GitHub lookup can verify this merge attempt. }
         projectId: { $ref: '#/components/schemas/Id' }
         toolCallId: { $ref: '#/components/schemas/Id' }
         kind: { type: string, enum: [coordinator-input, coordinator-failed, launch-needed, stale-store, history-degraded, uncertain-effect] }
@@ -794,6 +795,7 @@ components:
             - { $ref: '#/components/schemas/IssueControl' }
             - { $ref: '#/components/schemas/PlanDecision' }
             - { $ref: '#/components/schemas/Merge' }
+            - { $ref: '#/components/schemas/Reconcile' }
             - { $ref: '#/components/schemas/Deliver' }
             - { $ref: '#/components/schemas/Delete' }
             - { $ref: '#/components/schemas/Coordinator' }
@@ -1031,6 +1033,14 @@ components:
         hostId: { $ref: '#/components/schemas/Id' }
         target: { $ref: '#/components/schemas/Target' }
         diff: { type: string }
+    Reconcile:
+      type: object
+      description: Verify an uncertain merge against GitHub and record the outcome. Never retries the original operation.
+      additionalProperties: false
+      required: [kind, receiptId]
+      properties:
+        kind: { const: reconcile }
+        receiptId: { type: string, format: uuid }
     Merge:
       type: object
       additionalProperties: false
@@ -1063,6 +1073,15 @@ components:
         hostId: { $ref: '#/components/schemas/Id' }
         commandId: { type: string, format: uuid }
         state: { type: string, enum: [pending, applied, partial, rejected, unknown] }
+        resolution: { type: string, description: Verified evidence recorded separately from the immutable original response. }
+        mergeTarget:
+          type: object
+          required: [projectId, issueId, url, headSha]
+          properties:
+            projectId: { $ref: '#/components/schemas/Id' }
+            issueId: { $ref: '#/components/schemas/Id' }
+            url: { $ref: '#/components/schemas/PullUrl' }
+            headSha: { $ref: '#/components/schemas/Sha' }
         summary: { type: string }
         results:
           type: array

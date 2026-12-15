@@ -6,6 +6,7 @@ import {
 } from "./delivery.ts";
 import { TASKS, reviewPlan } from "./taskPlan.ts";
 import { namedReviewWorkspace } from "./workspaces.ts";
+import { mergeBinding } from "./reconcile.ts";
 import { linkedPull, pullSummary } from "./pulls.ts";
 import type { Tasks } from "./tasks.ts";
 import type { Briefs } from "./brief.ts";
@@ -49,6 +50,7 @@ export const allCommands = [
   "import",
   "review",
   "review-again",
+  "reconcile",
   "answer",
   "follow-up",
   "halt",
@@ -444,6 +446,7 @@ export class View {
       summary: string;
       projectId?: string;
       toolCallId?: string;
+      canReconcile?: boolean;
     }[] = [];
     const projects = repoRuns(work, time).map((repo) => {
       const { project, run } = repo,
@@ -486,27 +489,45 @@ export class View {
         noticeId: "history",
         summary: "History is incomplete. Inspect the observer.",
       });
-    for (const u of this.journal.unknown())
-      notices.push({
-        kind: "uncertain-effect",
-        noticeId: String(u.id),
-        summary: "Inspect workg command " + u.id,
-      });
     const runs = new Map(work.runs.map((r) => [r.projectId, r]));
     const stale = new Set(
       projects.filter((r) => r.stale).map((r) => r.projectId),
     );
-    const repoIssues = work.issues
-      .map((i) =>
-        this.card(
-          i.projectId,
-          i,
-          runs.get(i.projectId),
-          time,
-          stale.has(i.projectId),
+    const unknown = this.journal.unknown();
+    const cards = work.issues.map((i) =>
+      this.card(
+        i.projectId,
+        i,
+        runs.get(i.projectId),
+        time,
+        stale.has(i.projectId),
+      ),
+    );
+    for (const u of unknown) {
+      const noticeId = String(u.id);
+      const entry = this.journal.receipt(noticeId)!;
+      const match = mergeBinding(entry.body, entry.scope, cards);
+      notices.push({
+        kind: "uncertain-effect",
+        noticeId,
+        canReconcile: !!match && this.active && !this.reviewSession,
+        projectId: match?.projectId,
+        summary: clean(
+          (match
+            ? match.url
+                .replace("https://github.com/", "")
+                .replace("/pull/", "#") +
+              " · " +
+              match.headSha.slice(0, 8) +
+              " · "
+            : "") + entry.body.summary,
+          512,
         ),
-      )
-      .filter((i) => all || i.displayState !== "done" || i.attention);
+      });
+    }
+    const repoIssues = cards.filter(
+      (i) => all || i.displayState !== "done" || i.attention,
+    );
     const issues = [...repoIssues, ...(this.tasks?.cards(all) ?? [])];
     const rank = (i: (typeof issues)[number]) =>
       i.attention?.kind === "decision"

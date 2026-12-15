@@ -81,6 +81,12 @@ export interface Receipt {
   commandId: string;
   state: "pending" | "applied" | "partial" | "rejected" | "unknown";
   summary: string;
+  mergeTarget?: {
+    projectId: string;
+    issueId: string;
+    url: string;
+    headSha: string;
+  };
   results: Result[];
   warnings: string[];
 }
@@ -157,7 +163,11 @@ export class Journal {
     return (
       r && {
         ...r,
-        body: JSON.parse(String(r.body)) as Receipt,
+        body: {
+          ...JSON.parse(String(r.body)),
+          ...(r.resolution ? { resolution: String(r.resolution) } : {}),
+        } as Receipt,
+        scope: String(r.scope),
         status: Number(r.status),
         digest: String(r.digest),
         code: String(r.code),
@@ -177,6 +187,14 @@ export class Journal {
     this.db
       .prepare("INSERT INTO receipts VALUES(?,?,?,?,202,NULL,NULL)")
       .run(body.commandId, digest, scope, JSON.stringify(body));
+  }
+  pinMerge(r: Receipt, target: NonNullable<Receipt["mergeTarget"]>) {
+    r.mergeTarget = target;
+    this.db
+      .prepare(
+        "UPDATE receipts SET body=? WHERE id=? AND json_extract(body,'$.state')='pending'",
+      )
+      .run(JSON.stringify(r), r.commandId);
   }
   finish(r: Receipt, status = 200, code = "") {
     this.db

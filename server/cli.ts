@@ -36,7 +36,7 @@ try {
     await (await import("./admin.ts")).admin(cmd, args);
   } else
     console.log(
-      "workgraphd serve [--observer | --active [--legacy]]\n  review-pr URL [--check | --rex]\n  config export | check FILE | apply FILE | stage DIRECTORY\n  project add PATH [NAME] | remove ID | group ID NAME | pause ID | unpause ID\n  attachment add ID FILE\n  inspect | backup DIRECTORY | reconcile UUID EVIDENCE",
+      "workgraphd serve [--observer | --active [--legacy]]\n  review-pr URL [--check | --rex]\n  config export | check FILE | apply FILE | stage DIRECTORY\n  project add PATH [NAME] | remove ID | group ID NAME | pause ID | unpause ID\n  attachment add ID FILE\n  inspect | backup DIRECTORY | reconcile UUID EVIDENCE\n  reconcile UUID --github [--preview]",
     );
 } catch (e) {
   console.error(e instanceof Error ? e.message : "Command failed");

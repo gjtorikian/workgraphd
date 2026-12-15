@@ -696,6 +696,7 @@ export async function mergeGithubPullRequest(
   url: string,
   expectedHead?: string,
   squash?: { beforeWrite: () => void; onApproved: () => void },
+  hooks = squash,
 ): Promise<MergeOutcome> {
   const ref = parsePullRequestUrl(url);
   if (!ref) throw new HttpError(400, "Invalid GitHub PR URL");
@@ -759,7 +760,7 @@ export async function mergeGithubPullRequest(
   // A second approval adds nothing, so one that is there is enough.
   let approved = false;
   if (pr?.reviewDecision !== "APPROVED") {
-    squash?.beforeWrite();
+    hooks?.beforeWrite();
     try {
       await ghRunner(
         cwd,
@@ -784,11 +785,11 @@ export async function mergeGithubPullRequest(
           `GitHub did not take the approval of ${ref.label}: ${ghRefusal(e)}`,
         );
     }
-    if (approved) squash?.onApproved();
+    if (approved) hooks?.onApproved();
     if (squash) await checkedHead(cwd, ref.url, expectedHead!, false);
   }
 
-  squash?.beforeWrite();
+  hooks?.beforeWrite();
   try {
     if (squash) {
       const result = await ghRunner(cwd, [
@@ -1045,6 +1046,7 @@ export async function openPulls(
         url: ref.url,
         headSha: text(row.headRefOid),
         headRepository: owner + "/" + name,
+        headBranch: text(row.headRefName),
         ...(url && withDescription
           ? {
               description: {

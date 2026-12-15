@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { unresolved, verifyMerge, resolveVerified } from "./v1/reconcile.ts";
 import { parseLease } from "./normalize.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -139,6 +141,42 @@ export function validateProjects(projects: RegistryEntry[], active: boolean) {
 }
 export async function admin(cmd: string, args: string[]) {
   const [sub, id, name] = args;
+  // A verified resolution is safe with a live supervisor, including hosts
+  // predating the v1 reconcile command. Never instantiate Journal here: its
+  // startup recovery would mark other clients' pending commands unknown.
+  if (cmd === "reconcile" && sub && id === "--github") {
+    if (args.length > 3 || (name && name !== "--preview"))
+      throw Error("reconcile UUID --github [--preview]");
+    const profilePath = path.join(config, "profile.json");
+    const snapshot = JSON.parse(
+      execFileSync(
+        "workg",
+        ["--profile", profilePath, "inbox", "--all", "--json"],
+        {
+          encoding: "utf8",
+          timeout: 35000,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      ),
+    );
+    const hostId = fs.readFileSync(path.join(state, "host-id"), "utf8").trim();
+    if (!hostId || snapshot.hostId !== hostId) throw Error("Work host changed");
+    const file = path.join(state, "state.db");
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || info.uid !== process.getuid?.())
+      throw Error("Invalid host database");
+    const db = new DatabaseSync(file, { readOnly: name === "--preview" });
+    try {
+      db.exec("PRAGMA busy_timeout=3000");
+      const record = unresolved(db, sub, hostId);
+      const verified = await verifyMerge(state, record, snapshot.issues);
+      if (!name) resolveVerified(db, record, verified.evidence);
+      console.log((name ? "Preview · " : "Reconciled · ") + verified.evidence);
+    } finally {
+      db.close();
+    }
+    return;
+  }
   lock(config);
   try {
     const file = registryPath();
