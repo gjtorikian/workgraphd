@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline/promises";
 import { query, scratch, seed, stored } from "../server/testStore.ts";
@@ -131,6 +131,100 @@ async function stop() {
     await exited;
   }
 }
+
+// Load the real bot adapters only when given a local checkout. All inputs,
+// the seen file and the recipient belong to the disposable rehearsal.
+async function exerciseBot(checkout, issueId, url) {
+  const load = (file) =>
+    import(pathToFileURL(path.resolve(checkout, file)).href);
+  const { createBoardWatch } = await load("board-watch.ts");
+  const { createBoardReactions } = await load("board-reactions.ts");
+  const messages = [],
+    imports = [];
+  const endpoint = JSON.parse(fs.readFileSync(profile, "utf8")).endpoint;
+  assert.equal(endpoint, "http://127.0.0.1:" + env.WORKGRAPHD_PORT + "/api/v1");
+  const localFetch = (target, init) => {
+    assert(target.startsWith(endpoint + "/"));
+    if (init.method === "POST") imports.push(JSON.parse(init.body).commandId);
+    return fetch(target, { ...init, redirect: "error" });
+  };
+  const config = {
+    profile,
+    url: endpoint,
+    stateFile: path.join(root, "seen.json"),
+    user: "UDEMO",
+    review: "memo",
+  };
+  const client = {
+    conversations: {
+      replies: async () => ({ messages: [{ ts: "1", text: url }] }),
+      open: async () => ({ ok: true, channel: { id: "DDEMO" } }),
+    },
+    chat: {
+      postMessage: async (msg) => {
+        messages.push(msg);
+        return { ok: true, ts: "2" };
+      },
+    },
+    reactions: { add: async () => ({ ok: true }) },
+  };
+  const options = {
+    config,
+    client,
+    fetch: localFetch,
+    allowedUsers: new Set([config.user]),
+  };
+  // A decision already announced by the legacy watcher stays silent.
+  write(
+    "seen.json",
+    JSON.stringify({ keys: ["demo/" + issueId + ":decision"] }),
+  );
+  const watch = createBoardWatch(options);
+  const checkSeen = () => {
+    const ids = work(["inbox"]).issues.flatMap((i) =>
+      i.attention ? [i.attention.attentionId] : [],
+    );
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(config.stateFile, "utf8")).keys,
+      ids.sort(),
+    );
+  };
+  assert.equal(await watch.poll(), 0);
+  checkSeen();
+  const receive = () =>
+    createBoardReactions(options).handle({
+      user: config.user,
+      reaction: config.review,
+      event_ts: "3",
+      item: { type: "message", channel: "CDEMO", ts: "1" },
+    });
+  assert.equal(await receive(), "imported");
+  assert.equal(imports.length, 1);
+  const first = work(["command", imports[0]]);
+  assert.equal(first.results[0].outcome, "review-only");
+  return {
+    async ready(ref) {
+      assert.equal(ref, "demo/" + first.results[0].issueId);
+      assert.equal(await watch.poll(), 1);
+      checkSeen();
+      assert.equal(messages.length, 1);
+      assert(messages[0].text.includes("workg show " + ref));
+    },
+    async restart() {
+      assert.equal(await receive(), "imported");
+      assert.deepEqual(imports, [imports[0], imports[0]]);
+      assert.deepEqual(work(["command", imports[0]]), first);
+      assert.equal(work(["inbox", "--all"]).issues.length, 2);
+      assert.equal(await createBoardWatch(options).poll(), 0);
+      checkSeen();
+      assert.equal(messages.length, 1);
+      console.log(
+        "Passed bot handover, one new alert and duplicate delivery across restart.",
+      );
+    },
+  };
+}
+
 async function rehearse() {
   if (device) {
     const doctor = JSON.parse(
@@ -184,6 +278,7 @@ async function rehearse() {
     JSON.stringify(
       coerceFile({
         projects: [{ id: "demo", name: "Rehearsal", path: dir }],
+        steps: { prReview: { auto: false, extra: "", skills: [] } },
         checks: { demo: { command: "true", setup: null } },
       }),
     ),
@@ -269,11 +364,15 @@ async function rehearse() {
   await start();
   const meta = work(["doctor"]);
   assert(meta.commands.includes("review"));
+  const bot = process.env.WORKGRAPHD_REHEARSAL_BOT
+    ? await exerciseBot(process.env.WORKGRAPHD_REHEARSAL_BOT, id, pr.url)
+    : undefined;
   const result = work(["review", "this"]);
   assert.equal(result.state, "applied");
   const ref = "demo/" + result.results[0].issueId;
   for (let i = 0; i < 50 && !work(["show", ref]).review; i++) await delay(100);
   assert(work(["tools", ref]).events.some((e) => e.kind === "tool-end"));
+  await bot?.ready(ref);
   const snapshot = work(["inbox"]);
   const target = snapshot.issues.find((x) => x.target.issueId === id).target;
   const req = {
@@ -372,6 +471,7 @@ async function rehearse() {
   await stop();
   await start();
   assert.deepEqual(work(["command", receipt.commandId]), receipt);
+  await bot?.restart();
   if (!device) assert.deepEqual(work(["submit"], req), receipt);
   const updated = work(["inbox", "--all"]);
   const resolved = updated.issues.find((x) => x.target.issueId === id);

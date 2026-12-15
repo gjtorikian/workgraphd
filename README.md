@@ -60,6 +60,16 @@ launchctl bootout "gui/$(id -u)/com.workgraph.workgraphd"
 
 The agent writes service.log and service.err under the state directory. Reconnect via Rex after login. A service restart does not depend on the terminal staying open.
 
+### Move an existing board to the active service
+
+1. Stop intake and the Slack scheduler. Drain the old server, disable its restarter and stop the observer. Record intentional coordinator stops. Only one supervisor may own the stores.
+2. Compare the staged registry with the original using `workgraphd config check "$HOME/.config/pi-workgraph-ui/registry.json"`. Check that the PR caches agree, the service uses the same Pi directory and store policy, and any required import credentials are in the private daemon environment.
+3. Run `workgraphd inspect` and reconcile live work before proceeding. Back up with `workgraphd backup "$backup/sqlite"` under a fresh private directory. Save the other files listed under Operation and the observer plist. Verify the copy with `node --import tsx scripts/verify-restore.mjs "$backup/sqlite" "$legacyCheckout" "$(command -v workg)"`.
+4. Run the disposable rehearsal below. After it passes, regenerate the LaunchAgent with `--active --port 4517` in place of `--port 4520`. Keep the original config and state paths. Bootstrap it and compare `workg doctor --json` and `workg inbox --all --json` with the observer. Check the host ID, project IDs, pauses, attention and any active runs. Reopen the Inbox using `workg rex open`.
+5. Point the bot's `WORKG_PROFILE` at the absolute path to the daemon's `profile.json`. Retain its seen file, schedules, run history and thread sessions. Resume at most one scheduler.
+
+For rollback, stop intake and drain the active service. Check pending commands and external effects before switching back. Preserve the latest stores and receipts. Restoring the observer plist and bootstrapping it again returns to read-only operation. Verify host identity and issue state before enabling a writer.
+
 ## Operation
 
 Run offline commands after draining and stopping this service. Every administrator takes the profile lock.
@@ -89,6 +99,13 @@ node --import tsx scripts/rehearse.mjs "$(command -v workg)" --rex
 ```
 
 The first command uses disposable Git and SQLite data, simulated GitHub and Pi processes, and the installed client to test review, tools, answering, restart and receipt replay. The second adds Mac and iPhone checks. Run `workg rex install` after updating the CLI. The legacy argument for an absolute path to workgraph.lua still works when the file matches the installed bundle.
+
+To include [gjt-bot-ian](https://github.com/gjtorikian/gjt-bot-ian), supply its local source checkout. The rehearsal uses the real bot adapters and a simulated Slack client. It verifies that an existing decision stays silent, a new review generates one notification and retrying the same reaction after restart returns the original receipt.
+
+```sh
+WORKGRAPHD_REHEARSAL_BOT="$HOME/Developer/gjt-bot-ian" \
+  node --import tsx scripts/rehearse.mjs "$(command -v workg)"
+```
 
 1. Keep the launcher open and join the temporary **Workgraph rehearsal** session on both devices. In the iPhone palette, choose **Workgraph · Inspect rehearsal**. Only this action uses the temporary profile. Return in the launcher also requests the picker.
 2. Choose **Sample decision → implementer · interrupted → tool-end · check → Answer decision**. The compatibility failure is a fixture. Type an answer, cancel at the preview and confirm the sample still needs a decision. Repeat and choose **Send answer** once.
