@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render a per-user plist. Installation and launch are separate steps."""
-import argparse, os, pathlib, plistlib, sys
+import argparse, os, pathlib, plistlib, subprocess, sys
 parser=argparse.ArgumentParser()
 parser.add_argument('--node',required=True)
 parser.add_argument('--daemon',required=True)
@@ -8,6 +8,7 @@ parser.add_argument('--config',required=True)
 parser.add_argument('--state',required=True)
 parser.add_argument('--port',default='4520',type=int)
 parser.add_argument('--active',action='store_true')
+parser.add_argument('--dotnet-root',help='Absolute path to a .NET SDK installation for Workgraph checks')
 a=parser.parse_args()
 if a.active and a.port!=4517:
     parser.error("Active cutover uses port 4517")
@@ -17,6 +18,22 @@ for value in [a.node,a.daemon,a.config,a.state]:
 home=str(pathlib.Path.home())
 env=dict(HOME=home,WORKGRAPHD_PORT=str(a.port),WORKGRAPHD_CONFIG_DIR=a.config,
          WORKGRAPHD_STATE_DIR=a.state,PATH=':'.join([os.path.dirname(a.node),home+'/.local/bin','/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin']))
+if a.dotnet_root is not None:
+    if not os.path.isabs(a.dotnet_root) or os.pathsep in a.dotnet_root:
+        parser.error('--dotnet-root requires one absolute SDK directory')
+    root = os.path.normpath(a.dotnet_root)
+    # DOTNET_ROOT guides app hosts. The shell selects the CLI using PATH.
+    # Keep the service independent of interactive shell and version-manager setup.
+    env['DOTNET_ROOT'] = root
+    env['PATH'] = root + os.pathsep + env['PATH']
+    try:
+        probe = subprocess.run([os.path.join(root, 'dotnet'), '--list-sdks'],
+                               cwd=home, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        parser.error('Cannot run dotnet --list-sdks under --dotnet-root')
+    if probe.returncode or not probe.stdout.strip():
+        parser.error('No usable .NET SDK under --dotnet-root. Check dotnet --list-sdks')
 for key in ['PI_CODING_AGENT_DIR','WORKGRAPH_STORE','XDG_CONFIG_HOME','XDG_STATE_HOME']:
     if os.getenv(key):
         env[key]=os.environ[key]
