@@ -439,6 +439,28 @@ describe("a follow-up on a pull request card", () => {
     return { dir, id };
   }
 
+  it("distinguishes pre-existing PR changes from edits in the plan", async () => {
+    const base = "d".repeat(40);
+    const card = reviewCard({ workgraph_base_commit: base });
+    const { issue } = await followUpIssue(
+      card.dir,
+      card.id,
+      "Check the fix",
+      stopped,
+    );
+    expect(issue.description).toContain("original workspace base " + base);
+    expect(issue.description).toContain("verification targets");
+    expect(issue.description).toContain("still match the PR head");
+    const missing = reviewCard({ workgraph_base_commit: "untrusted metadata" });
+    const next = await followUpIssue(
+      missing.dir,
+      missing.id,
+      "Check the fix",
+      stopped,
+    );
+    expect(next.issue.description).not.toContain("untrusted metadata");
+  });
+
   it("makes the card ready work that knows its pull request", async () => {
     const card = reviewCard();
     const { issue } = await followUpIssue(card.dir, card.id, ASK, stopped);

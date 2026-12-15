@@ -228,8 +228,18 @@ export async function followUpIssue(
     (typeof before.metadata.workgraph_followup_branch === "string"
       ? before.metadata.workgraph_followup_branch
       : undefined);
+  // The scope check compares against the retained checkout's original
+  // base. Files already changed on a PR can otherwise look like new edits.
+  const base = before.metadata.workgraph_base_commit;
+  const scopeBase =
+    typeof base === "string" && /^[0-9a-f]{40}$/.test(base)
+      ? "the original workspace base " + base
+      : "the original workspace base";
   const context = [
     pr ? `Existing pull request: ${pr.url}` : "",
+    pr
+      ? `The scope check compares the final tree with ${scopeBase}. When planning, inspect the existing PR diff. List files that must stay as they arrived as verification targets and confirm they still match the PR head. Keep these separate from files you intend to edit.`
+      : "",
     branch ? `Existing branch: ${branch}` : "",
     // A review card's pull request was opened by someone else, so no step of
     // this workflow has its branch yet.

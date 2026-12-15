@@ -664,6 +664,15 @@ export class Commands {
         }
         if (!["approve-plan", "reject-plan"].includes(k))
           throw new HttpError(422, "Unsupported operation");
+        if (
+          k === "reject-plan" &&
+          /^(?:approve(?:d| (?:the |this )?plan)?|(?:plan )?looks good(?:, go for it)?|yes|lgtm|go for it)[.!]*$/i.test(
+            a.feedback?.trim() ?? "",
+          )
+        )
+          conflict(
+            "This field rejects the plan. Use Approve plan to proceed. No new planning run was started.",
+          );
         const plan = planAt(cwd, id);
         if (!plan || plan.id !== a.planId) conflict("Plan changed");
         const { event, to, fields } = reviewPlan({
