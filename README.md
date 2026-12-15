@@ -93,7 +93,11 @@ launchctl print "gui/$(id -u)/com.workgraph.workgraphd"
 launchctl bootout "gui/$(id -u)/com.workgraph.workgraphd"
 ```
 
-The agent writes service.log and service.err under the state directory. Reconnect via Rex after login. A service restart does not depend on the terminal staying open.
+The agent uses the standard macOS scheduling policy so the API can answer Rex while workers run builds. It writes `service.log` and `service.err` under the state directory. Reconnect via Rex after login. Closing the terminal leaves the service running.
+
+If Rex shows a timeout, check `workg status` and the two logs before restarting. A delayed snapshot can leave the previous task state on screen while workers are still running. The Inbox retries on its own. A restart interrupts those workers. After a long pause, `service.err` records the timer delay and how much CPU time the daemon used over that interval. Sleep can also cause a delay.
+
+For an existing LaunchAgent, `plutil -extract ProcessType raw "$plist"` shows the policy on disk. If it says `Background`, use `plutil -replace ProcessType -string Standard "$plist"` and `plutil -lint "$plist"` to keep the same paths, mode and environment. The change takes effect at the next login or when you unload and load the job while it is idle. A kickstart alone reuses the loaded definition.
 
 ### Daily operation on the active service
 

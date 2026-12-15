@@ -455,14 +455,30 @@ async function main(): Promise<void> {
   }
   transportV1.ready();
   setInterval(() => journal.observe(() => journal.prune()), 600_000).unref();
+  // The Inbox gives a snapshot five seconds. Record larger stalls when
+  // timers resume, even if no request handler was able to log a failure.
+  const intervalMs = 5000;
   let last = Date.now();
+  let lastCpu = process.cpuUsage();
   setInterval(() => {
-    if (Date.now() - last > 30000) {
+    const now = Date.now();
+    const cpu = process.cpuUsage();
+    const gap = now - last;
+    if (gap >= 2 * intervalMs) {
+      const usedMs = Math.round(
+        (cpu.user + cpu.system - lastCpu.user - lastCpu.system) / 1000,
+      );
+      console.warn(
+        `[workgraphd] ${new Date(now).toISOString()} timer delayed by ${gap - intervalMs} ms (process CPU ${usedMs} ms over ${gap} ms)`,
+      );
+    }
+    last = now;
+    lastCpu = cpu;
+    if (gap > 30000) {
       store.poll();
       transportV1.change({ topic: "resync" });
     }
-    last = Date.now();
-  }, 5000).unref();
+  }, intervalMs).unref();
   console.log(
     "workgraphd " + (active ? "active" : "observer") + " " + identity.endpoint,
   );

@@ -20,9 +20,11 @@ env=dict(HOME=home,WORKGRAPHD_PORT=str(a.port),WORKGRAPHD_CONFIG_DIR=a.config,
 for key in ['PI_CODING_AGENT_DIR','WORKGRAPH_STORE','XDG_CONFIG_HOME','XDG_STATE_HOME']:
     if os.getenv(key):
         env[key]=os.environ[key]
+# Both modes serve interactive requests from Rex. A Background job puts
+# the API and all its workers under macOS's background resource limits.
 plistlib.dump(dict(Label='com.workgraph.workgraphd',
                   ProgramArguments=[a.node,a.daemon,'serve','--active' if a.active else '--observer'],
                   WorkingDirectory=a.config,EnvironmentVariables=env,RunAtLoad=True,
                   KeepAlive={'SuccessfulExit':False},ThrottleInterval=30,ExitTimeOut=35,
                   StandardOutPath=a.state+'/service.log',StandardErrorPath=a.state+'/service.err',
-                  ProcessType='Background',Umask=0o077),sys.stdout.buffer)
+                  ProcessType='Standard',Umask=0o077),sys.stdout.buffer)
