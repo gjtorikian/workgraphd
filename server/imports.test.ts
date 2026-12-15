@@ -229,6 +229,27 @@ describe("ingestItems", () => {
     expect(outcome.created[0]!.legacy).toBe(true);
   });
 
+  it("recognizes an older Slack card keyed by its reply timestamp when importing the parent", async () => {
+    const url = "https://example.slack.com/archives/C0123/p1700000000000001";
+    const existing = seed(ENTRY.path, {
+      title: "Earlier import",
+      metadata: {
+        [SOURCE_KEY]: "slack",
+        [SOURCE_URL_KEY]:
+          url.replace("000001", "000002") + "?thread_ts=1700000000.000001",
+        [SOURCE_REF_KEY]: "slack:C0123/p1700000000000002",
+      },
+    });
+    const ref = "slack:C0123/p1700000000000001";
+    const outcome = await ingestItems(
+      ENTRY,
+      [item({ url, source: "slack", ref })],
+      deps,
+    );
+    expect(outcome.created).toEqual([]);
+    expect(outcome.existing).toEqual([{ ref, id: existing }]);
+  });
+
   it("bounds an oversized body and says so", async () => {
     const outcome = await ingestItems(
       ENTRY,
@@ -256,7 +277,7 @@ describe("ingestItems", () => {
  * place the composition — and its ordering — is exercised end to end.
  */
 describe("runImport: refusing a URL", () => {
-  const env = { linearApiKey: null, slackToken: null };
+  const env = { linearApiKey: null };
 
   async function reason(url: string): Promise<string> {
     try {
@@ -623,7 +644,7 @@ describe("ingestItems: force", () => {
 });
 
 describe("runImport: force", () => {
-  const env = { linearApiKey: null, slackToken: null };
+  const env = { linearApiKey: null };
   const ISSUE_URL = "https://github.com/acme/site/issues/12";
 
   it("passes force through and says so in the notes", async () => {
@@ -661,7 +682,7 @@ describe("runImport: force", () => {
  * repo's worth of issues: it decides which links, this imports them together.
  */
 describe("runImport: several links at once", () => {
-  const env = { linearApiKey: null, slackToken: null };
+  const env = { linearApiKey: null };
   const issue = (n: number) => `https://github.com/acme/site/issues/${n}`;
 
   /** A gh that knows every issue except the ones listed as missing. */

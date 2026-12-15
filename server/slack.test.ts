@@ -1,42 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { readSlackThread } from "./slackMcp.ts";
 import {
   describeSlackUrl,
   fetchSlackItems,
   parseSlackUrl,
-  setSlackApi,
   type SlackRef,
 } from "./slack.ts";
-import { HttpError } from "./workgraph.ts";
-
-afterEach(() => {
-  setSlackApi(null);
-});
-
-/** One recorded Web API call, so a test can assert what Slack was asked. */
-interface Call {
-  method: string;
-  params: Record<string, string>;
-  token: string;
-}
-
-/** Install a seam that answers each call from `responses`, in order. */
-function stubSlack(responses: unknown[]): Call[] {
-  const calls: Call[] = [];
-  setSlackApi(async (method, params, token) => {
-    calls.push({ method, params, token });
-    return responses[calls.length - 1];
-  });
-  return calls;
-}
-
-async function rejection(promise: Promise<unknown>): Promise<HttpError> {
-  try {
-    await promise;
-  } catch (e) {
-    return e as HttpError;
-  }
-  throw new Error("expected the call to reject");
-}
 
 const PERMALINK = "https://acme.slack.com/archives/C0123ABCD/p1712345678901234";
 
@@ -78,10 +47,15 @@ describe("parseSlackUrl", () => {
     expect(parseSlackUrl(withQuery)?.url).toBe(withQuery);
   });
 
-  it("treats a malformed thread_ts as absent rather than failing", () => {
-    expect(parseSlackUrl(`${PERMALINK}?thread_ts=nonsense`)).toMatchObject({
-      threadTs: null,
-    });
+  it("rejects an unverifiable parent or channel instead of reading another message", () => {
+    for (const suffix of [
+      "?thread_ts=nonsense",
+      "?thread_ts=",
+      "?cid=C9",
+      "/unexpected",
+    ]) {
+      expect(parseSlackUrl(PERMALINK + suffix)).toBeNull();
+    }
   });
 
   it("tolerates a trailing slash", () => {
@@ -186,169 +160,137 @@ describe("parseSlackUrl", () => {
   });
 });
 
-describe("fetchSlackItems: without a token", () => {
-  it("makes one link-only item and never calls the API", async () => {
-    const calls = stubSlack([]);
-    expect(await fetchSlackItems(REF, null)).toEqual([
+describe("Slack thread imports through Pi", () => {
+  const ref = parseSlackUrl(
+    PERMALINK + "?thread_ts=1712345600.000100&cid=C0123ABCD",
+  )!;
+  const channel = "Channel: #acme (C0123ABCD)\n\n";
+  const parent =
+    "=== THREAD PARENT MESSAGE ===\nFrom: Sam\nMessage TS: 1712345600.000100\n> Parent\n> Second line";
+  const reply =
+    "\n\n=== REPLY 1 ===\nFrom: Jo\nReply TS: 1712345678.901234\n> Reply";
+  const done = "There are no more messages in this thread.\n";
+  it("uses the opener for the title and the parent as a stable source ref even from a reply", async () => {
+    const items = await fetchSlackItems(ref, async (asked) => {
+      expect(asked).toEqual({
+        ...REF,
+        url: ref.url,
+        threadTs: "1712345600.000100",
+      });
+      return readSlackThread(asked, async (args) => {
+        expect(args.message_ts).toBe(ref.threadTs);
+        expect(args).not.toHaveProperty("oldest");
+        return { messages: channel + parent + reply, pagination: done };
+      });
+    });
+    expect(items).toEqual([
       {
         source: "slack",
-        ref: "slack:C0123ABCD/p1712345678901234",
-        url: PERMALINK,
-        title: "Slack thread in C0123ABCD",
-        body: null,
-      },
-    ]);
-    expect(calls).toEqual([]);
-  });
-
-  it("mints the same ref it would with a token, so dedup still holds", async () => {
-    stubSlack([
-      { ok: true, messages: [{ user: "U1", text: "Something is broken" }] },
-    ]);
-    const [withToken] = await fetchSlackItems(REF, "xoxb-1");
-    const [withoutToken] = await fetchSlackItems(REF, null);
-    expect(withToken!.ref).toBe(withoutToken!.ref);
-  });
-});
-
-describe("fetchSlackItems: with a token", () => {
-  it("reads the thread and folds it into ONE item", async () => {
-    const calls = stubSlack([
-      {
-        ok: true,
-        messages: [
-          { user: "U1", text: "The importer drops attachments" },
-          { user: "U2", text: "Repro:\nopen a link" },
-        ],
-      },
-    ]);
-
-    expect(await fetchSlackItems(REF, "xoxb-1")).toEqual([
-      {
-        source: "slack",
-        ref: "slack:C0123ABCD/p1712345678901234",
-        url: PERMALINK,
-        title: "The importer drops attachments",
-        body: "U1: The importer drops attachments\n\nU2: Repro:\nopen a link",
-      },
-    ]);
-    expect(calls).toEqual([
-      {
-        method: "conversations.replies",
-        params: {
-          channel: "C0123ABCD",
-          ts: "1712345678.901234",
-          limit: "50",
-        },
-        token: "xoxb-1",
+        ref: "slack:C0123ABCD/p1712345600000100",
+        url: ref.url,
+        title: "Parent",
+        body: "Sam · 1712345600.000100\nParent\nSecond line\n\nJo · 1712345678.901234\nReply",
       },
     ]);
   });
-
-  /** The reply's own ts would return only that message, not the thread. */
-  it("asks with the parent ts when the link pointed at a reply", async () => {
-    const calls = stubSlack([{ ok: true, messages: [{ text: "hi" }] }]);
-    await fetchSlackItems({ ...REF, threadTs: "1712345600.000100" }, "xoxb-1");
-    expect(calls[0]!.params.ts).toBe("1712345600.000100");
-  });
-
-  it("still refs the permalink's own message, not the parent", async () => {
-    stubSlack([{ ok: true, messages: [{ text: "hi" }] }]);
-    const items = await fetchSlackItems(
-      { ...REF, threadTs: "1712345600.000100" },
-      "xoxb-1",
+  it("keeps multiline posts, blank lines and indentation without copying thread metadata", async () => {
+    const response = await readSlackThread(ref, async () => ({
+      messages:
+        channel +
+        parent +
+        "\n\n    return item" +
+        reply +
+        "\nFollow up\n\nNo thread replies found.",
+      pagination: done,
+    }));
+    expect(response.body).toBe(
+      "Sam · 1712345600.000100\nParent\nSecond line\n\n    return item\n\nJo · 1712345678.901234\nReply\nFollow up",
     );
-    expect(items[0]!.ref).toBe("slack:C0123ABCD/p1712345678901234");
+    for (const bad of [
+      reply.replace("Reply TS:", "Timestamp:"),
+      reply.replace("From: Jo\n", ""),
+      reply.replace("1712345678.901234", "unknown"),
+    ]) {
+      await expect(
+        readSlackThread(REF, async () => ({
+          messages: channel + parent + reply + bad,
+          pagination: done,
+        })),
+      ).rejects.toThrow("verify");
+    }
   });
-
-  it("titles the card with the first LINE of the opener", async () => {
-    stubSlack([
-      {
-        ok: true,
-        messages: [{ user: "U1", text: "Importer bug\n\nlong details follow" }],
-      },
-    ]);
-    expect((await fetchSlackItems(REF, "xoxb-1"))[0]!.title).toBe(
-      "Importer bug",
-    );
+  it("handles provider cursors and includes messages on later pages exactly once", async () => {
+    const cursors: (string | undefined)[] = [];
+    const response = await readSlackThread(ref, async (args) => {
+      cursors.push(args.cursor);
+      return args.cursor
+        ? {
+            messages: channel + parent + reply,
+            pagination: { next_cursor: "" },
+          }
+        : {
+            messages: channel + parent,
+            pagination: { next_cursor: "c29tZS10b2tlbg==" },
+          };
+    });
+    expect(cursors).toEqual([undefined, "c29tZS10b2tlbg=="]);
+    expect(response.body.match(/Parent/g)).toHaveLength(1);
+    expect(response.body.endsWith("Reply")).toBe(true);
   });
-
-  it("truncates a long opener to 80 characters plus an ellipsis", async () => {
-    const long = "x".repeat(200);
-    stubSlack([{ ok: true, messages: [{ user: "U1", text: long }] }]);
-    const title = (await fetchSlackItems(REF, "xoxb-1"))[0]!.title;
-    expect(title).toBe(`${"x".repeat(80)}…`);
+  it("rejects an incomplete, inconsistent or inaccessible thread", async () => {
+    for (const pagination of [
+      undefined,
+      "more pages",
+      "cursor: repeats",
+      { next_cursor: "repeats" },
+    ]) {
+      await expect(
+        readSlackThread(ref, async () => ({
+          messages: channel + parent + reply,
+          pagination,
+        })),
+      ).rejects.toThrow("complete");
+    }
+    await expect(
+      readSlackThread(ref, async () => ({
+        messages: channel + parent,
+        pagination: done,
+      })),
+    ).rejects.toThrow("verify");
+    await expect(
+      readSlackThread(ref, async () => ({
+        messages: channel + reply,
+        pagination: done,
+      })),
+    ).rejects.toThrow("complete");
+    await expect(
+      readSlackThread(ref, async (args) =>
+        args.cursor
+          ? {
+              messages: channel + parent.replace("Parent", "Edited") + reply,
+              pagination: done,
+            }
+          : { messages: channel + parent, pagination: "cursor: next" },
+      ),
+    ).rejects.toThrow("complete");
   });
-
-  it("leaves a title of exactly 80 characters alone", async () => {
-    const exact = "y".repeat(80);
-    stubSlack([{ ok: true, messages: [{ user: "U1", text: exact }] }]);
-    expect((await fetchSlackItems(REF, "xoxb-1"))[0]!.title).toBe(exact);
-  });
-
-  it("labels a message with no user rather than dropping it", async () => {
-    stubSlack([{ ok: true, messages: [{ text: "posted by an app" }] }]);
-    expect((await fetchSlackItems(REF, "xoxb-1"))[0]!.body).toBe(
-      "unknown: posted by an app",
-    );
-  });
-
-  it("skips textless messages (joins, file shares) in the transcript", async () => {
-    stubSlack([
-      {
-        ok: true,
-        messages: [
-          { user: "U1", text: "Real message" },
-          { user: "U2", subtype: "channel_join" },
-          { user: "U3", text: "" },
-          "nonsense",
-          { user: "U4", text: "Another" },
-        ],
-      },
-    ]);
-    expect((await fetchSlackItems(REF, "xoxb-1"))[0]!.body).toBe(
-      "U1: Real message\n\nU4: Another",
-    );
-  });
-
-  it("falls back to the channel title when the thread has no readable text", async () => {
-    stubSlack([{ ok: true, messages: [] }]);
-    expect(await fetchSlackItems(REF, "xoxb-1")).toMatchObject([
-      { title: "Slack thread in C0123ABCD", body: null },
-    ]);
-  });
-
-  it("falls back when the opener itself is textless", async () => {
-    stubSlack([
-      {
-        ok: true,
-        messages: [{ user: "U1", subtype: "channel_join" }, { text: "later" }],
-      },
-    ]);
-    expect(await fetchSlackItems(REF, "xoxb-1")).toMatchObject([
-      { title: "Slack thread in C0123ABCD", body: "unknown: later" },
-    ]);
-  });
-});
-
-/** Slack reports failures as HTTP 200 with `ok:false`, so status proves nothing. */
-describe("fetchSlackItems: failures", () => {
-  it("raises a 502 naming Slack's error code", async () => {
-    stubSlack([{ ok: false, error: "channel_not_found" }]);
-    const err = await rejection(fetchSlackItems(REF, "xoxb-1"));
-    expect(err.status).toBe(502);
-    expect(err.message).toBe("Slack API: channel_not_found");
-  });
-
-  it("raises a 502 when ok is missing entirely", async () => {
-    stubSlack([{ messages: [] }]);
-    const err = await rejection(fetchSlackItems(REF, "xoxb-1"));
-    expect(err.status).toBe(502);
-    expect(err.message).toBe("Slack API: unknown error");
-  });
-
-  it("raises a 502 for a body that is not an object", async () => {
-    stubSlack(["not a slack response"]);
-    expect((await rejection(fetchSlackItems(REF, "xoxb-1"))).status).toBe(502);
+  it.each([80, 81])(
+    "bounds a %i character title, keeping the full transcript",
+    async (n) => {
+      const opening = "a".repeat(n);
+      const items = await fetchSlackItems(REF, async () => ({
+        opening,
+        body: opening + "\nother",
+      }));
+      expect(items[0]!.title).toBe("a".repeat(80) + (n > 80 ? "…" : ""));
+      expect(items[0]!.body).toBe(opening + "\nother");
+    },
+  );
+  it("never starts a link-only task on an access failure", async () => {
+    await expect(
+      fetchSlackItems(REF, async () => {
+        throw Error("no access");
+      }),
+    ).rejects.toThrow("no access");
   });
 });

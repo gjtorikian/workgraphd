@@ -4,6 +4,8 @@ import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
 import { planTasks, TASKS, type PlanRequest } from "./taskPlan.ts";
+import { resolveSlackReview, slackReviewRequest } from "./slackReview.ts";
+import { parseSlackUrl } from "../slack.ts";
 import { namedWorkspaces } from "./workspaces.ts";
 import { discover } from "./discover.ts";
 import { quality } from "./quality.ts";
@@ -131,7 +133,13 @@ export function api(app: Express, v: View, c: Commands) {
       capabilities: [
         "changes",
         ...(v.tasks
-          ? ["host-tasks", "manual-delivery", "named-workspaces"]
+          ? [
+              "host-tasks",
+              "manual-delivery",
+              "named-workspaces",
+              "slack-review-links",
+              "slack-thread-imports",
+            ]
           : []),
         "history",
         "review-targets",
@@ -226,20 +234,27 @@ export function api(app: Express, v: View, c: Commands) {
     )
       throw new HttpError(400, "Invalid task request or wrong host.");
     const request = req.body as PlanRequest;
-    const pr =
-      !request.scratch &&
-      !request.paths?.length &&
-      !request.after?.length &&
-      /^(?:review\s+)?(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)$/i.exec(
-        request.description.trim(),
-      );
-    if (pr) {
-      const matches = await v.targets({ url: pr[1] });
+    const automatic =
+      !request.scratch && !request.paths?.length && !request.after?.length;
+    // Reactions are a separate client. They already supply exact GitHub
+    // links or explicit scratch tasks and don't use the operator's Pi login.
+    const slack = automatic ? slackReviewRequest(request.description) : null;
+    if (slack && req.get("X-Workgraph-Client") === "slack")
+      throw new HttpError(400, "Supply a GitHub PR URL from the Slack bot.");
+    const url = slack
+      ? await resolveSlackReview(slack)
+      : automatic &&
+        /^(?:review\s+)?(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)$/i.exec(
+          request.description.trim(),
+        )?.[1];
+    if (url) {
+      const matches = await v.targets({ url });
       if (matches.length !== 1)
         throw new HttpError(409, "Choose one open pull request.");
       const row = matches[0]!;
       return void res.json({
         hostId,
+        ...(slack ? { via: "slack" } : {}),
         choices: [
           {
             label:
@@ -333,6 +348,19 @@ export function api(app: Express, v: View, c: Commands) {
       .json("receipt" in reply.data ? reply.data.receipt : reply.data);
   });
   r.post("/commands", async (req, res) => {
+    const action = req.body?.action;
+    if (
+      req.get("X-Workgraph-Client") === "slack" &&
+      action?.kind === "import" &&
+      Array.isArray(action.urls) &&
+      action.urls.some(
+        (url: unknown) => typeof url === "string" && parseSlackUrl(url),
+      )
+    )
+      throw new HttpError(
+        400,
+        "The Slack bot must supply its own message text or a GitHub URL.",
+      );
     const reply = await c.submit(req.body);
     res.status(reply.status).json(reply.data);
   });

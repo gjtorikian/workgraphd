@@ -2086,6 +2086,8 @@ esac
 set -e
 input=$(cat)
 echo "$input" | grep -q 'untrusted-pr-patch'
+echo "$*" | grep -q -- '--no-mcp'
+if echo "$input" | grep -Eq 'slack.com/archives/|private-message-sentinel'; then exit 1; fi
 case " $* " in
  *" --no-tools "*) if echo "$input" | grep -q 'sample PR description'; then exit 1; fi
    text="Patch only" ;;
@@ -2109,6 +2111,196 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
       add: { kind: "workspace-add", name: "platform monorepo", path: checkout },
     };
   }
+
+  function mockSlackMcp() {
+    // Simulate Pi's npm layout. The real subprocess loads only this fixture.
+    const pkg = path.join(tmp.root, "fake-pi");
+    const modules = path.join(pkg, "dist", "extensions", "mcp");
+    const bin = path.join(tmp.root, "pi");
+    const calls = path.join(tmp.root, "calls.jsonl");
+    const fixture = path.join(tmp.piHome, "reply.json");
+    fs.mkdirSync(modules, { recursive: true });
+    fs.renameSync(bin, path.join(pkg, "dist", "cli.js"));
+    fs.symlinkSync(path.join(pkg, "dist", "cli.js"), bin);
+    fs.writeFileSync(
+      path.join(pkg, "package.json"),
+      JSON.stringify({
+        name: "@earendil-works/pi-coding-agent",
+        type: "module",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(modules, "config.js"),
+      `
+      import fs from "node:fs";
+      export function loadMcpConfig({ agentDir, projectTrusted }) {
+        if (projectTrusted !== false || process.env.SLACK_BOT_TOKEN) throw Error();
+        const config = JSON.parse(fs.readFileSync(agentDir + "/reply.json"));
+        return {servers:[{name:"slack",scope:"global",config}]};
+      }
+      export const getMcpToolExposure = (config, name) => config.exposure ?? "direct";
+    `,
+    );
+    fs.writeFileSync(
+      path.join(modules, "runtime.js"),
+      `
+      import fs from "node:fs";
+      export class McpOAuthCredentialStore {}
+      export const createDefaultTransport = () => {};
+      export class McpServerConnection {
+        tools = [{ name: "slack_read_thread" }, { name: "slack_send_message" }];
+        constructor({entry}) { this.cfg = entry.config; }
+        async getClient() {
+          if (this.cfg.login) { this.state = "needs-auth"; throw Error("private-message-sentinel"); }
+        }
+        async callTool(name, args) {
+          fs.appendFileSync(process.env.PI_CODING_AGENT_DIR + "/../calls.jsonl", JSON.stringify({name, args}) + "\\n");
+          const data = args.cursor ? this.cfg.next : this.cfg;
+          return {isError: this.cfg.isError, content:[{ type: "text", text: JSON.stringify({
+            messages: data.messages, pagination_info: data.pagination ?? "There are no more messages in this thread."
+          }) }]};
+        }
+        async close() {}
+      }
+    `,
+    );
+    const description =
+      "review https://example.slack.com/archives/C0123/p1700000000000001";
+    const messages =
+      "Channel: #support (C0123)\n\n=== THREAD PARENT MESSAGE ===\nFrom: Test\nTime: Now\nMessage TS: 1700000000.000001\n> private-message-sentinel <" +
+      reviewUrl +
+      "|PR>";
+    const respond = (extra = {}) =>
+      fs.writeFileSync(
+        fixture,
+        JSON.stringify({
+          url: "https://mcp.slack.com/mcp",
+          messages,
+          ...extra,
+        }),
+      );
+    respond();
+    return { description, messages, respond, calls };
+  }
+
+  it("imports an entire Slack thread from a reply, deduplicates parent links and refuses bot lookups", async () => {
+    const { description, messages, respond, calls } = mockSlackMcp();
+    const urls = [
+      description.slice("review ".length).replace("000001", "000002") +
+        "?thread_ts=1700000000.000001&cid=C0123",
+    ];
+    const action = { kind: "import", projectId: "demo", urls };
+    await up(true, { SLACK_BOT_TOKEN: "never-pass-through" });
+    headers["X-Workgraph-Client"] = "slack";
+    expect((await submit(action)).status).toBe(400);
+    delete headers["X-Workgraph-Client"];
+    expect(fs.existsSync(calls)).toBe(false);
+    const before = listIssues(dir)!.length;
+    expect((await submit(action)).status).toBe(409);
+    expect(listIssues(dir)).toHaveLength(before);
+    const long = "x".repeat(100_101);
+    respond({
+      pagination: "Use the following cursor: next-page",
+      messages:
+        messages +
+        "\n\n=== REPLY 1 ===\nFrom: Lee\nReply TS: 1700000000.000002\n> Fix the example\n> Keep the table",
+      next: {
+        messages:
+          messages +
+          "\n\n=== REPLY 2 ===\nFrom: Jo\nReply TS: 1700000000.000003\n> " +
+          long +
+          "\n> End of the thread",
+      },
+    });
+    const r = await submit(action);
+    expect(r.status).toBe(200);
+    expect(r.body.results[0].sourceRef).toBe("slack:C0123/p1700000000000001");
+    const issue = stored(dir, r.body.results[0].issueId);
+    expect(issue.title).toContain("private-message-sentinel");
+    expect(issue.description!.split("private-message-sentinel")).toHaveLength(
+      2,
+    );
+    expect(issue.description).toContain(
+      "Lee · 1700000000.000002\nFix the example\nKeep the table",
+    );
+    expect(issue.description).toContain(
+      "Jo · 1700000000.000003\n" + long + "\nEnd of the thread",
+    );
+    expect(
+      (await get("/projects/demo/issues/" + issue.id)).description,
+    ).toContain("End of the thread");
+    const reads = fs
+      .readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(reads.at(-1).args).toEqual({
+      channel_id: "C0123",
+      message_ts: "1700000000.000001",
+      response_format: "detailed",
+      limit: 1000,
+      cursor: "next-page",
+    });
+    const repeat = await submit({
+      ...action,
+      urls: [description.slice("review ".length)],
+    });
+    expect(repeat.body.results[0].outcome).toBe("existing");
+    expect(listIssues(dir)).toHaveLength(before + 1);
+  });
+
+  it("previews Slack links through Pi alone and submits only the pinned GitHub review", async () => {
+    const { add } = namedReviewFixture();
+    const { description, messages, respond, calls } = mockSlackMcp();
+    await up(true, { SLACK_BOT_TOKEN: "never-pass-through" });
+    expect((await get("/meta")).capabilities).toContain("slack-review-links");
+    expect((await submit(add)).status).toBe(200);
+    const direct = await preview({ description: reviewUrl });
+    headers["X-Workgraph-Client"] = "slack";
+    expect((await preview({ description })).message).toContain("GitHub PR URL");
+    expect(await preview({ description: reviewUrl })).toEqual(direct);
+    delete headers["X-Workgraph-Client"];
+    expect(
+      (await preview({ description, scratch: true })).choices[0].action.kind,
+    ).toBe("run");
+    expect(fs.existsSync(calls)).toBe(false);
+    const resolved = await preview({ description });
+    expect(resolved).toEqual({ ...direct, via: "slack" });
+    expect(JSON.parse(fs.readFileSync(calls, "utf8"))).toEqual({
+      name: "slack_read_thread",
+      args: {
+        channel_id: "C0123",
+        message_ts: "1700000000.000001",
+        response_format: "detailed",
+        limit: 1,
+      },
+    });
+    // A changing message must not redirect a previously confirmed review.
+    respond({ messages: messages + "\n> " + reviewUrl + "1" });
+    const result = await submit(resolved.choices[0].action);
+    expect(result.status).toBe(200);
+    const detail = await waitFor(result.body.results[0].issueId, "delivered");
+    expect(detail.result).toBe("Read source");
+    expect(JSON.stringify(detail)).not.toMatch(
+      /private-message-sentinel|slack\.com/,
+    );
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
+    for (const [fields, error] of [
+      [{ messages: messages + "\n> " + reviewUrl + "1" }, "Multiple PRs"],
+      [{ isError: true }, "could not read"],
+      [{ login: true }, "pi mcp login slack"],
+      [{ exposure: "hidden" }, "Enable slack_read_thread"],
+      [{ url: "https://example.org/mcp" }, "Enable slack_read_thread"],
+    ] as const) {
+      respond(fields);
+      const failure = await preview({ description });
+      expect(failure.message).toContain(error);
+      expect(JSON.stringify(failure)).not.toMatch(
+        /private-message-sentinel|slack\.com/,
+      );
+      expect(failure.choices).toBeUndefined();
+    }
+  });
 
   it("uses a named checkout for a read-only review without subscribing, polling or starting a coordinator", async () => {
     const { checkout, git, add } = namedReviewFixture();

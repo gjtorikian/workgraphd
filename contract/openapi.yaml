@@ -112,6 +112,7 @@ paths:
     post:
       operationId: planTasks
       summary: Resolve a task to local workspaces without starting it
+      description: With the slack-review-links capability, a Slack permalink alone or prefixed by review resolves one PR from the exact message using Pi's Slack MCP on the host. No Slack text is included in the action. Explicit scratch tasks, workspaces and prerequisites skip this lookup.
       requestBody:
         required: true
         content:
@@ -827,6 +828,9 @@ components:
       required: [hostId, choices]
       properties:
         hostId: { $ref: '#/components/schemas/Id' }
+        via:
+          const: slack
+          description: One pinned GitHub review resolved from a Slack message. Preview metadata only.
         choices:
           type: array
           items:
@@ -914,6 +918,7 @@ components:
         priority: { type: integer, minimum: 0, maximum: 4 }
     Import:
       type: object
+      description: With slack-thread-imports, a Slack parent or reply link copies the full thread through the operator's Pi Slack MCP and starts work in the selected project. Use a task plan for a private PR review.
       additionalProperties: false
       required: [kind, projectId, urls]
       properties:

@@ -39,6 +39,8 @@ export const taskFlags = [
   "-p",
   "--no-session",
   "--no-extensions",
+  // Pi's built-in --tools list alone can leave MCP tools enabled. Resolve
+  // operator-supplied Slack links on the host before starting a worker.
   "--no-mcp",
   "--no-skills",
   "--no-prompt-templates",

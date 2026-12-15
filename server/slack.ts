@@ -1,32 +1,7 @@
-/**
- * Slack adapter: turn a pasted message permalink into ONE importable item.
- *
- * A thread is one unit of work, never one per message. Slack conversations are
- * how a piece of work gets described, not a list of tasks — fanning a 40-reply
- * thread out into 40 drafts would be indistinguishable from a bug. So this
- * module always returns exactly one item, with the thread's text as its body.
- *
- * Unlike Linear, a missing credential is a DEGRADATION here rather than an
- * error: the permalink alone identifies the work, so a token-less import still
- * produces a usable draft that links back to the conversation. That is why
- * `fetchSlackItems` takes `string | null` and never calls the API for null.
- *
- * ---------------------------------------------------------------------------
- * API NOTES — https://slack.com/api
- *
- * Permalinks       `/archives/<CHANNEL>/p<digits>`, where the digits are the
- *                  message ts with its dot removed. Recovering the ts means
- *                  putting the dot back before the last SIX digits — Slack's
- *                  microsecond suffix is fixed-width, the seconds part is not.
- * ?thread_ts=      Present when the link points at a REPLY. It is the parent's
- *                  ts, and it is the one `conversations.replies` wants; passing
- *                  the reply's own ts returns just that message.
- * ok:false         A Slack failure is HTTP 200 with `{ok:false, error:"..."}`,
- *                  so the status code alone proves nothing.
- * ---------------------------------------------------------------------------
- */
+/** A Slack permalink names one message. For a reply, thread_ts names its
+ * parent, and the path still names the exact reply to review or import. */
 import type { SourceItem } from "./imports.ts";
-import { HttpError } from "./workgraph.ts";
+import { readSlackThread } from "./slackMcp.ts";
 
 export interface SlackRef {
   /** Channel id as it appears in the permalink, e.g. "C0123ABCD". */
@@ -43,16 +18,13 @@ export interface SlackRef {
 const CHANNEL_ID = /^[A-Z][A-Z0-9]+$/;
 
 /** `p` + the ts digits. Seven is the shortest plausible epoch-second prefix. */
-const P_NUMBER = /^p(\d{7,})$/;
+const P_NUMBER = /^p([1-9]\d{6,19})$/;
 
 /** Slack timestamps are `<seconds>.<microseconds>`, both all-digit. */
-const SLACK_TS = /^\d+\.\d+$/;
+const SLACK_TS = /^[1-9]\d{0,13}\.\d{6}$/;
 
 /** Slack's microsecond suffix, the fixed-width half of a ts. */
 const TS_FRACTION_DIGITS = 6;
-
-/** One page of replies. Long threads are summarized by the link, not copied. */
-const REPLY_LIMIT = 50;
 
 /** Card titles are one line; past this the thread's own text is the detail. */
 const MAX_TITLE_CHARS = 80;
@@ -71,7 +43,15 @@ export function parseSlackUrl(url: string): SlackRef | null {
   } catch {
     return null;
   }
-  if (parsed.protocol !== "https:") return null;
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    /\s/.test(url) ||
+    !/^\/archives\/[^/]+\/[^/]+\/?$/.test(parsed.pathname)
+  )
+    return null;
   // Endswith, not equals: the workspace subdomain is required. Bare slack.com
   // serves marketing pages, never permalinks.
   if (!parsed.hostname.toLowerCase().endsWith(".slack.com")) return null;
@@ -83,11 +63,20 @@ export function parseSlackUrl(url: string): SlackRef | null {
 
   const digits = P_NUMBER.exec(message)?.[1];
   if (!digits) return null;
+  const params = parsed.searchParams;
+  const threadTs = params.get("thread_ts");
+  if (
+    (threadTs !== null && !SLACK_TS.test(threadTs)) ||
+    params.getAll("thread_ts").length > 1 ||
+    params.getAll("cid").length > 1 ||
+    (params.has("cid") && params.get("cid") !== channel)
+  )
+    return null;
 
   return {
     channel,
     ts: insertTsDot(digits),
-    threadTs: asTimestamp(parsed.searchParams.get("thread_ts")),
+    threadTs,
     url,
   };
 }
@@ -140,136 +129,30 @@ function insertTsDot(digits: string): string {
   return `${digits.slice(0, split)}.${digits.slice(split)}`;
 }
 
-/** The ts digits back out of a parsed ref, for the dedup ref and nothing else. */
-function tsDigits(ts: string): string {
-  return ts.replace(".", "");
+/** Every permalink in a conversation refers to the same project issue. */
+export function slackThreadRef(ref: SlackRef): string {
+  return (
+    "slack:" + ref.channel + "/p" + (ref.threadTs ?? ref.ts).replace(".", "")
+  );
 }
 
-/** A ts-shaped value, or null. A malformed `thread_ts` is treated as absent. */
-function asTimestamp(value: string | null): string | null {
-  return value && SLACK_TS.test(value) ? value : null;
-}
-
-/** GET a Slack Web API method. Injectable so tests never touch the network. */
-export type SlackApi = (
-  method: string,
-  params: Record<string, string>,
-  token: string,
-) => Promise<unknown>;
-
-const defaultApi: SlackApi = async (method, params, token) => {
-  const query = new URLSearchParams(params).toString();
-  const res = await fetch(`https://slack.com/api/${method}?${query}`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
-    throw new HttpError(502, `Slack API returned HTTP ${res.status}`);
-  }
-  try {
-    return (await res.json()) as unknown;
-  } catch {
-    throw new HttpError(502, "Slack API returned a non-JSON response");
-  }
-};
-
-let api: SlackApi = defaultApi;
-
-/** Swap the Slack transport (tests). Pass null to restore the default. */
-export function setSlackApi(fn: SlackApi | null): void {
-  api = fn ?? defaultApi;
-}
-
-/**
- * Resolve a permalink to the single item it represents.
- *
- * With a token the thread is read and becomes the draft's body; with `null` the
- * link is all we have and the item carries `body: null`, which the caller
- * reports as a degradation. Either way the ref is identical, so importing the
- * same link again after the token appears is still a dedup hit, not a second
- * card.
- */
+/** Explicit imports copy the thread into one project issue. Private reviews
+ * have a separate path that only extracts a PR from the selected post. */
 export async function fetchSlackItems(
   ref: SlackRef,
-  token: string | null,
+  read = readSlackThread,
 ): Promise<SourceItem[]> {
-  const base: SourceItem = {
-    source: "slack",
-    ref: `slack:${ref.channel}/p${tsDigits(ref.ts)}`,
-    url: ref.url,
-    title: `Slack thread in ${ref.channel}`,
-    body: null,
-  };
-  if (!token) return [base];
-
-  const body = asRecord(
-    await api(
-      "conversations.replies",
-      {
-        channel: ref.channel,
-        // The parent's ts when the link points at a reply, or the thread would
-        // come back as the single message that was linked.
-        ts: ref.threadTs ?? ref.ts,
-        limit: String(REPLY_LIMIT),
-      },
-      token,
-    ),
-  );
-  if (!body) throw new HttpError(502, "Slack API returned an unreadable body");
-  if (body.ok !== true) {
-    throw new HttpError(
-      502,
-      `Slack API: ${asString(body.error) ?? "unknown error"}`,
-    );
-  }
-
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  const transcript = messages
-    .map((message) => renderMessage(message))
-    .filter((line): line is string => line !== null);
-
+  const { opening, body } = await read(ref);
+  const line = opening.split(/\r?\n/, 1)[0]!.trim();
+  const title =
+    line.length > MAX_TITLE_CHARS ? line.slice(0, MAX_TITLE_CHARS) + "…" : line;
   return [
     {
-      ...base,
-      title: titleFor(messages[0]) ?? base.title,
-      body: transcript.length > 0 ? transcript.join("\n\n") : null,
+      source: "slack",
+      ref: slackThreadRef(ref),
+      url: ref.url,
+      title,
+      body,
     },
   ];
-}
-
-/** `<user>: <text>`, or null for a message with nothing to read. */
-function renderMessage(message: unknown): string | null {
-  const text = asString(asRecord(message)?.text);
-  if (!text) return null;
-  // Bot and app messages have no `user`; the transcript still wants the shape.
-  const user = asString(asRecord(message)?.user) ?? "unknown";
-  return `${user}: ${text}`;
-}
-
-/**
- * The thread's opener, first line only, as the card title. Slack messages are
- * paragraphs — a full one would be a title nobody can scan.
- */
-function titleFor(message: unknown): string | null {
-  const text = asString(asRecord(message)?.text);
-  if (!text) return null;
-  const line = text
-    .split("\n")
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!line) return null;
-  return line.length > MAX_TITLE_CHARS
-    ? `${line.slice(0, MAX_TITLE_CHARS)}…`
-    : line;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
-
-/** A string with something in it, or null — blank is as absent as missing. */
-function asString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
 }

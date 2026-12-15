@@ -56,7 +56,12 @@ import {
 } from "./linear.ts";
 import { normalizeIssue } from "./normalize.ts";
 import type { RegistryEntry } from "./registry.ts";
-import { describeSlackUrl, fetchSlackItems, parseSlackUrl } from "./slack.ts";
+import {
+  describeSlackUrl,
+  fetchSlackItems,
+  parseSlackUrl,
+  slackThreadRef,
+} from "./slack.ts";
 import { skipsPlan, triageMarks, type Triage } from "./triage.ts";
 import { createStarted, HttpError, uiActor } from "./workgraph.ts";
 
@@ -75,8 +80,8 @@ export interface SourceItem {
   reviewQueue?: boolean;
 }
 
-/** Slack threads can be arbitrarily long; a card is a pointer, not an
- * archive. */
+/** Other source adapters bound descriptions. Slack imports explicitly
+ * request the complete discussion. */
 export const MAX_BODY_CHARS = 10_000;
 
 export interface IngestDeps {
@@ -143,6 +148,14 @@ function refsInStore(repoPath: string): Map<string, string> {
     if (typeof ref === "string" && ref && !refs.has(ref)) {
       refs.set(ref, issue.id);
     }
+    // Older imports keyed replies by their own timestamp. Recognize the
+    // parent in the saved URL without migrating existing issue history.
+    const url = issue.metadata[SOURCE_URL_KEY];
+    if (issue.metadata[SOURCE_KEY] === "slack" && typeof url === "string") {
+      const link = parseSlackUrl(url);
+      if (link && !refs.has(slackThreadRef(link)))
+        refs.set(slackThreadRef(link), issue.id);
+    }
   }
   return refs;
 }
@@ -152,7 +165,7 @@ function cardDescription(item: SourceItem): string {
   const body = item.body?.trim();
   if (!body) return header;
   const bounded =
-    body.length > MAX_BODY_CHARS
+    item.source !== "slack" && body.length > MAX_BODY_CHARS
       ? `${body.slice(0, MAX_BODY_CHARS)}\n\n[truncated at ${MAX_BODY_CHARS} characters — full content at the link above]`
       : body;
   return `${header}\n\n${bounded}`;
@@ -310,18 +323,12 @@ export async function ingestItems(
 /** Env seam so tests can supply credentials without mutating process.env. */
 export interface ImportEnv {
   linearApiKey: string | null;
-  slackToken: string | null;
 }
 
 export function importEnvFromProcess(): ImportEnv {
   const env = process.env;
   return {
     linearApiKey: env.LINEAR_API_KEY?.trim() || null,
-    slackToken:
-      env.SLACK_TOKEN?.trim() ||
-      env.SLACK_BOT_TOKEN?.trim() ||
-      env.SLACK_USER_TOKEN?.trim() ||
-      null,
   };
 }
 
@@ -372,9 +379,8 @@ interface ResolvedUrl {
 
 /**
  * Classify one URL and resolve it to items (one per Linear issue in a list
- * URL). Creates nothing. Unusable URLs are a 400; a missing credential
- * degrades to a link-only item wherever the URL alone identifies the unit of
- * work.
+ * URL). Creates nothing. Unusable URLs are a 400; a Linear issue without credentials
+ * retains its link. A Slack import needs a readable message before work can start.
  */
 async function resolveUrl(
   entry: RegistryEntry,
@@ -429,12 +435,8 @@ async function resolveUrl(
   if (slack) {
     return {
       source: "slack",
-      items: await fetchSlackItems(slack, env.slackToken),
-      notes: env.slackToken
-        ? []
-        : [
-            "No Slack token (SLACK_TOKEN / SLACK_BOT_TOKEN) — imported the link only; the run has to read the thread from its URL",
-          ],
+      items: await fetchSlackItems(slack),
+      notes: [],
     };
   }
 
