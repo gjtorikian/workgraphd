@@ -153,6 +153,7 @@ const store = new ProjectStore(
     // Forward reference is safe: nothing is read before store.start().
     if (!automating || draining) return;
     view.briefs?.schedule();
+    commands.evaluatePushes(projectId);
     autoRun.evaluate(projectId);
     autoReview.evaluate(projectId);
     mergeCheck.evaluate(projectId);

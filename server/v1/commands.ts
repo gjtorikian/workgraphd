@@ -3,9 +3,11 @@ import {
   mergeIntent,
   publish,
   pushIntent,
+  pushRequest,
   waitingForDelivery,
   type Deliver,
 } from "./delivery.ts";
+import { pushTarget, pushReceipt, pushVerified, queuePush } from "./push.ts";
 import { reviewPlan } from "../../shared/plan-review.ts";
 import fs from "node:fs";
 import { parse } from "yaml";
@@ -155,9 +157,16 @@ export class Commands {
           : ["follow-up", "answer"].includes(a.kind)
             ? a.instructions
             : undefined;
-        if (pushIntent(request))
+        const push = pushRequest(request);
+        if (
+          (push || pushIntent(request)) &&
+          (!push ||
+            !["follow-up", "answer"].includes(a.kind) ||
+            !a.target ||
+            p === TASKS)
+        )
           conflict(
-            "Nothing pushed. Use Git to update an existing branch. For a new PR, preview the verified change with workg deliver REF.",
+            "Nothing pushed. Use push on a linked existing branch. For a new PR, preview the verified change with workg deliver REF.",
           );
         if (a.kind === "follow-up" && mergeIntent(request))
           conflict(
@@ -343,6 +352,69 @@ export class Commands {
       ),
     ]);
   }
+  // Triggered by the same store refresh that observes a completed review.
+  // The original command receipt is the only authority to publish.
+  evaluatePushes(p: string) {
+    const v = this.view,
+      j = v.journal;
+    if (!v.active || v.reviewSession) return;
+    for (const i of v.store.issuesCached(p)) {
+      if (!i.metadata.workgraphd_push_request || !waitingForDelivery(i))
+        continue;
+      const grant = pushReceipt(v, p, i);
+      if (!grant || grant.state !== "applied" || grant.pushTarget?.commit)
+        continue;
+      const task = withIssueControl("workgraphd", p, async () => {
+        const cwd = v.entry(p).path,
+          id = i.id;
+        await withIssueControl(cwd, id, async () => {
+          const guard = () => {
+            const issue = v.raw(p, id);
+            if (
+              v.project(p).stale ||
+              !waitingForDelivery(issue) ||
+              pushReceipt(v, p, issue)?.commandId !== grant.commandId
+            )
+              conflict("The work changed before delivery. Nothing was pushed.");
+            return issue;
+          };
+          const r = pushReceipt(v, p, v.raw(p, id));
+          if (
+            !r ||
+            r.commandId !== grant.commandId ||
+            r.state !== "applied" ||
+            !j.beginPush(r)
+          )
+            return;
+          let external = false;
+          try {
+            if (j.unknown().some((u) => u.scope === hash(p, id)))
+              conflict("Reconcile an earlier uncertain effect first.");
+            await pushVerified(v, r, r.pushTarget!, guard, () => {
+              external = true;
+            });
+            r.state = "applied";
+            j.finish(r);
+          } catch (e) {
+            r.state = external ? "unknown" : "rejected";
+            r.summary =
+              e instanceof HttpError
+                ? clean(e.message)
+                : "Cannot confirm delivery. Check the PR and command receipt.";
+            j.finish(r, 409, r.state === "unknown" ? "unknown" : "push_failed");
+          } finally {
+            v.store.refresh(p);
+          }
+        });
+      });
+      this.inFlight.add(task);
+      void task
+        .finally(() => this.inFlight.delete(task))
+        .catch(() => {
+          j.degraded = true;
+        });
+    }
+  }
   private async perform(
     a: Action,
     p: string,
@@ -515,6 +587,57 @@ export class Commands {
       const cancel = (req: Parameters<RunManager["haltIssue"]>[1]) =>
         runs.haltIssue(p, req);
       if (k === "answer" || k === "follow-up") {
+        const instruction = pushRequest(a.instructions);
+        if (
+          k === "follow-up" &&
+          /^(?:cancel (?:the )?push|do not push|don't push|keep (?:it )?local)[.!]?$/i.test(
+            a.instructions!.trim(),
+          ) &&
+          pushReceipt(v, p, issue)
+        ) {
+          atomic(cwd, () => {
+            guard();
+            patchIssue(
+              cwd,
+              id,
+              { metadata: { workgraphd_push_request: "" } },
+              uiActor(),
+            );
+          });
+          result("push-cancelled", id);
+          r.summary = "Push canceled. Work stays local.";
+          return;
+        }
+        const pin = instruction ? await pushTarget(v, p, issue) : undefined;
+        if (pin) {
+          guard();
+          if (instruction === "push" && waitingForDelivery(issue)) {
+            await pushVerified(v, r, pin, guard, external);
+            return;
+          }
+          if (instruction === "push" && k === "follow-up") {
+            if (
+              issue.metadata.workgraph_delivery !== "manual" ||
+              issue.status === "closed" ||
+              issue.status === "blocked" ||
+              issue.metadata.workgraph_halted
+            )
+              conflict(
+                "No verified change or active implementation for this existing branch. Use fix and push to start work.",
+              );
+            atomic(cwd, () => {
+              guard();
+              patchIssue(
+                cwd,
+                id,
+                { metadata: { workgraphd_push_request: r.commandId } },
+                uiActor(),
+              );
+            });
+            queuePush(issue, r, pin);
+            return;
+          }
+        }
         const check = await checkForReady(
           entry,
           saved,
@@ -522,15 +645,20 @@ export class Commands {
           undefined,
           "follow-up",
         );
-        await followUpIssue(
+        const follow = await followUpIssue(
           cwd,
           id,
           a.instructions!,
           cancel,
           a.decisionId,
-          { ...check, workgraphd_command: r.commandId },
+          {
+            ...check,
+            workgraphd_command: r.commandId,
+            ...(pin ? { workgraphd_push_request: r.commandId } : {}),
+          },
           guard,
         );
+        if (pin) queuePush(follow.issue, r, pin);
         result("ready", id);
         return;
       }

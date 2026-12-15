@@ -166,7 +166,7 @@ export async function haltIssue(
 /** Follow-ups keep the same local boundary as a new implementation.
  * A linked PR supplies context, never permission to update its branch. */
 export const GITHUB_ACTIONS_RULE =
-  "Keep changes local for checks and independent review. Do not push, publish a PR, approve, merge or post comments. The operator handles delivery separately.";
+  "Keep changes local for checks and independent review. Do not push, publish a PR, approve, merge or post comments. The host handles an explicit push after verification. Finish local work without asking for a delivery decision.";
 
 /** How much of a review a follow-up carries. Its card keeps all of it. */
 const MAX_REVIEW_CHARS = 12_000;
@@ -306,6 +306,7 @@ export async function followUpIssue(
       id,
       {
         metadata: {
+          workgraphd_push_request: "",
           ...extra,
           workgraph_original_description: original,
           ...(pr ? { workgraph_followup_pr_url: pr.url } : {}),

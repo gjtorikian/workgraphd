@@ -505,7 +505,7 @@ describe("a follow-up on a pull request card", () => {
   it("reserves publication and approval for explicit operator commands", () => {
     expect(GITHUB_ACTIONS_RULE).toContain("Do not push");
     expect(GITHUB_ACTIONS_RULE).toContain(
-      "operator handles delivery separately",
+      "host handles an explicit push after verification",
     );
   });
 

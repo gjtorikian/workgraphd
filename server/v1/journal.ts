@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import type { RunActivityEntry } from "../../shared/types.ts";
+import type { PushTarget } from "./push.ts";
 import { HttpError } from "../httpError.ts";
 export function hash(...items: unknown[]) {
   return createHash("sha256")
@@ -81,6 +82,7 @@ export interface Receipt {
   commandId: string;
   state: "pending" | "applied" | "partial" | "rejected" | "unknown";
   summary: string;
+  pushTarget?: PushTarget;
   mergeTarget?: {
     projectId: string;
     issueId: string;
@@ -187,6 +189,29 @@ export class Journal {
     this.db
       .prepare("INSERT INTO receipts VALUES(?,?,?,?,202,NULL,NULL)")
       .run(body.commandId, digest, scope, JSON.stringify(body));
+  }
+  // Claim a queued delivery once. An interruption from here on is treated
+  // like any other uncertain external write, never an automatic retry.
+  beginPush(r: Receipt) {
+    const claimed = this.db
+      .prepare(
+        "UPDATE receipts SET body=json_set(body,'$.state','pending'),status=202 WHERE id=? AND json_extract(body,'$.state')='applied' AND json_extract(body,'$.pushTarget.binding')=?",
+      )
+      .run(r.commandId, r.pushTarget!.binding!);
+    if (!claimed.changes) return false;
+    r.state = "pending";
+    return true;
+  }
+  pinPush(r: Receipt, target: PushTarget) {
+    r.pushTarget = target;
+    if (
+      !this.db
+        .prepare(
+          "UPDATE receipts SET body=? WHERE id=? AND json_extract(body,'$.state')='pending'",
+        )
+        .run(JSON.stringify(r), r.commandId).changes
+    )
+      throw new HttpError(409, "Push authorization changed. Nothing pushed.");
   }
   pinMerge(r: Receipt, target: NonNullable<Receipt["mergeTarget"]>) {
     r.mergeTarget = target;

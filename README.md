@@ -31,7 +31,7 @@ The Inbox projects a closed, accepted issue with matching proof as **verified**.
 
 Delivery honors `commit.gpgSign` in the original checkout, including repository-specific signing keys for one-off tasks. A required signature must succeed before the push. If Git cannot sign, the verified change stays local and can be retried. The preview never signs. A remote using SSH may also require separate approval to read or push. For example, a locked 1Password vault can block either step even when the app remembers a previous approval.
 
-An instruction such as `make the commit and push` does not authorize a worker to update an existing branch. The host declines that request before it can interrupt the reviewed result. Use the delivery preview to open a new PR, or update the intended existing branch separately.
+On an existing project PR, `workg push REF` or an explicit `commit and push` follow-up grants the host permission to fast-forward that PR’s exact head. A request during implementation waits for successful verification and independent review. `fix and push` starts the fix and requests publication. Use `cancel push` to withdraw a pending request. The worker keeps its changes local. The host checks the verified tree, target repository and branch, ancestry and remote head before updating GitHub. A changed head, fork, default branch or missing proof blocks publication. Slack reactions cannot grant a push. A new PR uses the delivery preview.
 
 ### Workspace search
 

@@ -1,4 +1,4 @@
-import { previewDelivery, resultDiff } from "./delivery.ts";
+import { previewDelivery, resultDiff, pushRequest } from "./delivery.ts";
 import { timingSafeEqual } from "node:crypto";
 import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
@@ -136,6 +136,7 @@ export function api(app: Express, v: View, c: Commands) {
           ? [
               "host-tasks",
               "manual-delivery",
+              "pr-push",
               "named-workspaces",
               "slack-review-links",
               "slack-thread-imports",
@@ -349,8 +350,28 @@ export function api(app: Express, v: View, c: Commands) {
   });
   r.post("/commands", async (req, res) => {
     const action = req.body?.action;
+    // A reaction can start work or a private review. Only an explicit
+    // operator command from Workgraph can grant publication on a PR.
+    const fromSlack = req.get("X-Workgraph-Client") === "slack";
     if (
-      req.get("X-Workgraph-Client") === "slack" &&
+      fromSlack &&
+      (![
+        "import",
+        "create",
+        "follow-up",
+        "run",
+        "review",
+      ].includes(action?.kind) ||
+        (action?.kind === "follow-up" &&
+          typeof action.instructions === "string" &&
+          pushRequest(action.instructions)))
+    )
+      throw new HttpError(
+        403,
+        "Slack reactions can start local work and private reviews only.",
+      );
+    if (
+      fromSlack &&
       action?.kind === "import" &&
       Array.isArray(action.urls) &&
       action.urls.some(

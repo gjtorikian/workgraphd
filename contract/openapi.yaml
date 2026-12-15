@@ -612,6 +612,7 @@ components:
         phase:
           type: [string, 'null']
           enum: [draft, ready, planning, plan_review, implementing, reviewing, revising, verifying, accepted, escalated, null]
+        pushStatus: { type: string }
         displayState: { type: string, enum: [paused, ready, working, reviewing, done, escalated] }
         actions:
           type: array
@@ -1074,6 +1075,18 @@ components:
         commandId: { type: string, format: uuid }
         state: { type: string, enum: [pending, applied, partial, rejected, unknown] }
         resolution: { type: string, description: Verified evidence recorded separately from the immutable original response. }
+        pushTarget:
+          type: object
+          required: [projectId, issueId, url, headSha, branch, base]
+          properties:
+            projectId: { $ref: '#/components/schemas/Id' }
+            issueId: { $ref: '#/components/schemas/Id' }
+            url: { $ref: '#/components/schemas/PullUrl' }
+            headSha: { $ref: '#/components/schemas/Sha' }
+            branch: { type: string }
+            base: { type: string }
+            binding: { type: string }
+            commit: { $ref: '#/components/schemas/Sha' }
         mergeTarget:
           type: object
           required: [projectId, issueId, url, headSha]

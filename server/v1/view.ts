@@ -1,3 +1,4 @@
+import { pushReceipt } from "./push.ts";
 import {
   acceptedProof,
   canDeliver,
@@ -286,6 +287,7 @@ export class View {
       m.pwui_review_state,
       m.workgraphd_outdated,
       m.workgraph_followup_at,
+      ...(m.workgraphd_push_request ? [m.workgraphd_push_request] : []),
       ...(m.workgraph_delivery
         ? [
             i.title,
@@ -297,6 +299,7 @@ export class View {
           ]
         : []),
     );
+    const push = pushReceipt(this, p, i);
     const ready = waitingForDelivery(i);
     const verified = ready && !stale && !!acceptedProof(this.entry(p).path, i);
     const reason = ready
@@ -328,22 +331,26 @@ export class View {
           kind,
           attentionId: uid,
           summary: clean(
-            ready && !verified
-              ? "Local result lacks a matching review or check. Follow up to verify or close it."
-              : ready
-                ? "Local result ready. " +
-                  String(m.workgraph_last_verdict || "Inspect before delivery.")
-                : github &&
-                    !this.reviewSession &&
-                    (kind === "review-ready" || kind === "delivered")
-                  ? github +
-                    (outdated && pullRequest?.state === "OPEN"
-                      ? " · Review again."
-                      : "")
-                  : (outdated ? "Review outdated. " : "") +
-                    (this.reviewSession && kind === "review-ready"
-                      ? "Type a suggestion to ask Pi about these findings."
-                      : decision?.question || nextStep(i, time)),
+            ready && push && ["unknown", "rejected"].includes(push.state)
+              ? push.summary
+              : ready && !verified
+                ? "Local result lacks a matching review or check. Follow up to verify or close it."
+                : ready
+                  ? "Local result ready. " +
+                    String(
+                      m.workgraph_last_verdict || "Inspect before delivery.",
+                    )
+                  : github &&
+                      !this.reviewSession &&
+                      (kind === "review-ready" || kind === "delivered")
+                    ? github +
+                      (outdated && pullRequest?.state === "OPEN"
+                        ? " · Review again."
+                        : "")
+                    : (outdated ? "Review outdated. " : "") +
+                      (this.reviewSession && kind === "review-ready"
+                        ? "Type a suggestion to ask Pi about these findings."
+                        : decision?.question || nextStep(i, time)),
             20000,
           ),
           decisionId: kind === "decision" ? decision?.id : undefined,
@@ -398,6 +405,14 @@ export class View {
     return {
       target: { projectId: p, issueId: id, version },
       title: clean(i.title),
+      ...(push
+        ? {
+            pushStatus:
+              push.state === "pending"
+                ? "Pushing verified change…"
+                : push.summary,
+          }
+        : {}),
       status: i.status,
       phase,
       displayState: ready

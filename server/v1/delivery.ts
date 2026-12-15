@@ -16,7 +16,7 @@ import { clean, hash, type Target } from "./journal.ts";
 import { repository } from "./projects.ts";
 
 const exec = promisify(execFile);
-const sha = (v: unknown): v is string =>
+export const sha = (v: unknown): v is string =>
   typeof v === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 export function waitingForDelivery(i: Issue) {
   return (
@@ -94,7 +94,36 @@ const pushCommand = new RegExp(
   `^${commitFirst}push${changePhrase}${pushTarget}${endOfAction}`,
 );
 
-// An existing branch update cannot use the new-PR delivery path.
+// A complete positive instruction on a bound operator action can authorize
+// one PR branch update. A mention in prose or a request to work on "push
+// notifications" grants nothing. Never partially honor a compound command.
+const explicitPush = new RegExp(
+  "^" +
+    commitFirst +
+    "push" +
+    changePhrase +
+    "(?: to (?:(?:the|this|that) )?(?:(?:existing|current) )?(?:branch|pr|pull request|origin|github))?" +
+    "(?:,? (?:and|then) (?:watch|monitor|check) (?:the )?(?:ci|checks))?" +
+    "(?:,? please)?[.!]*$",
+);
+export function pushRequest(text = ""): "push" | "fix" | undefined {
+  const command = text
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^(?:ok(?:ay)?|yes|sure),? /, "")
+    .replace(/^please /, "")
+    .replace(/^go ahead and /, "");
+  if (explicitPush.test(command)) return "push";
+  const fix =
+    /^fix(?: (?:it|this|ci|the (?:tests?|checks?|build|failures?|issues?)))?(?:,? (?:and|then) |, )(.+)$/.exec(
+      command,
+    );
+  if (fix && explicitPush.test(fix[1]!)) return "fix";
+}
+
+// Also catch incomplete delivery requests, so they cannot accidentally
+// interrupt a running implementation or start a new task.
 export function pushIntent(text = "") {
   return pushCommand.test(commandText(text));
 }
@@ -111,7 +140,7 @@ export function mergeIntent(text = "") {
 function refused(message: string): never {
   throw new HttpError(409, message);
 }
-function git(cwd: string, ...args: string[]) {
+export function git(cwd: string, ...args: string[]) {
   try {
     return execFileSync("git", ["--no-replace-objects", ...args], {
       cwd,
@@ -199,7 +228,7 @@ export function resultDiff(s: DeliverySource) {
   );
 }
 
-function destination(s: DeliverySource) {
+export function destination(s: Pick<DeliverySource, "source" | "repo">) {
   const remote = git(
     s.source,
     "remote",
@@ -267,30 +296,34 @@ export function previewDelivery(s: DeliverySource) {
   return { action, stat };
 }
 
-async function prepareCommit(
-  s: DeliverySource,
-  a: Deliver,
-  baseEnv: NodeJS.ProcessEnv,
-) {
-  // commit-tree ignores commit.gpgSign without an explicit -S. Read the
-  // operator's effective repo config, including conditional includes. A
-  // one-off task has a private clone which must retain its own objects.
-  let sign: boolean;
+export function signsCommits(source: string) {
   try {
-    sign =
+    return (
       git(
-        s.source,
+        source,
         "config",
         "--type=bool",
         "--default=false",
         "--get",
         "commit.gpgSign",
-      ) === "true";
+      ) === "true"
+    );
   } catch {
     return refused(
       "Cannot read Git commit.gpgSign. Check the repository's signing configuration. Nothing was pushed.",
     );
   }
+}
+
+export async function prepareCommit(
+  s: DeliverySource,
+  a: Pick<Deliver, "tree" | "baseCommit" | "title">,
+  baseEnv: NodeJS.ProcessEnv,
+) {
+  // commit-tree ignores commit.gpgSign without an explicit -S. Read the
+  // operator's effective repo config, including conditional includes. A
+  // one-off task has a private clone which must retain its own objects.
+  const sign = signsCommits(s.source);
   const env = { ...baseEnv };
   if (s.source !== s.cwd) {
     env.GIT_OBJECT_DIRECTORY = git(

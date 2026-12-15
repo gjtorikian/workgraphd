@@ -1,5 +1,5 @@
 import { it, expect, beforeEach, afterEach, describe, vi } from "vitest";
-import { scratch, seed, stored, type Scratch } from "../testStore.ts";
+import { scratch, seed, sql, stored, type Scratch } from "../testStore.ts";
 import { retained } from "../fixtures/retained.ts";
 import { Journal, hash } from "./journal.ts";
 import { Observer, eventsOf } from "./observer.ts";
@@ -9,6 +9,7 @@ import {
   mergeIntent,
   publish,
   pushIntent,
+  pushRequest,
 } from "./delivery.ts";
 import { normalizeIssue } from "../normalize.ts";
 import fs from "node:fs";
@@ -1470,6 +1471,28 @@ exit 1
     });
     expect((await get("/meta")).slackLastSeen).toBeTruthy();
   });
+  it("keeps Slack reactions out of GitHub publication and push grants", async () => {
+    await up(true);
+    headers["X-Workgraph-Client"] = "slack";
+    for (const action of [
+      { kind: "follow-up", instructions: "please fix and push" },
+      { kind: "follow-up", instructions: "commit and push" },
+      { kind: "answer", instructions: "push" },
+      { kind: "merge" },
+      { kind: "deliver" },
+    ]) {
+      const reply = await submit(action);
+      expect(reply.status).toBe(403);
+      expect(reply.body.message).toContain(
+        "local work and private reviews only",
+      );
+    }
+    const result = await submit({
+      kind: "follow-up",
+      instructions: "fix this locally",
+    });
+    expect(result.status).toBe(400); // delegated to the normal target validator
+  });
   it("keeps observers read only", async () => {
     await up();
     expect((await submit({ kind: "project-add", path: dir })).status).toBe(403);
@@ -1500,14 +1523,20 @@ function committed(repo: string) {
   return git;
 }
 
-describe("manual delivery", () => {
+// These suites start full service processes and exercise real local Git
+// remotes or multiple staggered starts in one test.
+describe("manual delivery", { timeout: 15_000 }, () => {
   // Real Git objects and a bare, file-only remote. The two network commands
   // are redirected only in this test host. GitHub never receives a request.
-  async function result(fail = false) {
+  async function result(fail = false, linked = false) {
     const git = committed(dir);
     const bare = path.join(tmp.root, "remote");
     git("init", "--bare", "-q", bare);
     git("push", "-q", bare, "main");
+    if (linked) {
+      git("--git-dir=" + bare, "symbolic-ref", "HEAD", "refs/heads/main");
+      git("push", "-q", bare, "main:refs/heads/pr-7");
+    }
     git("remote", "add", "origin", "https://github.com/example/demo.git");
     const baseCommit = git("rev-parse", "HEAD"),
       baseTree = git("rev-parse", "HEAD^{tree}");
@@ -1527,6 +1556,12 @@ describe("manual delivery", () => {
       workgraph_result_tree: tree,
       workgraph_accepted_tree: tree,
       workgraph_last_verdict: "pass",
+      ...(linked
+        ? {
+            workgraph_followup_pr_url: "https://github.com/example/demo/pull/7",
+            workgraphd_review_head: baseCommit,
+          }
+        : {}),
     };
     const change = seed(dir, {
       status: "closed",
@@ -1549,6 +1584,21 @@ describe("manual delivery", () => {
       title: "Already done",
       metadata: { ...metadata, workgraph_delivery: "" },
     });
+    if (linked) {
+      fs.writeFileSync(
+        path.join(tmp.root, "pull-requests.json"),
+        JSON.stringify({
+          pullRequests: [
+            {
+              url: "https://github.com/example/demo/pull/7",
+              state: "OPEN",
+              checkedAt: new Date().toISOString(),
+              githubHead: baseCommit,
+            },
+          ],
+        }),
+      );
+    }
     const log = path.join(tmp.root, "operations");
     const binary = execFileSync("sh", ["-c", "command -v git"], {
       encoding: "utf8",
@@ -1570,6 +1620,11 @@ process.exit(cp.spawnSync(${JSON.stringify(binary)},args,{stdio:"inherit"}).stat
       path.join(tmp.root, "gh"),
       `#!/usr/bin/env node
 const fs=require('fs'), cp=require('child_process');
+if(process.argv[2]==="pr"&&process.argv[3]==="view"&&${linked}){
+  const pr={url:"https://github.com/example/demo/pull/7",state:"OPEN",headRepositoryOwner:{login:"example"},headRepository:{name:"demo"},headRefName:"pr-7",headRefOid:${JSON.stringify(baseCommit)},baseRefName:"main",baseRefOid:${JSON.stringify(baseCommit)}};
+  const overrides=${JSON.stringify(path.join(tmp.root, "head.json"))};
+  console.log(JSON.stringify({...pr,...(fs.existsSync(overrides)?JSON.parse(fs.readFileSync(overrides)):{} )}));process.exit(0);
+}
 if(process.argv[2]!=="api")process.exit(1);
 fs.appendFileSync(${JSON.stringify(log)},"gh\\n");
 if(!process.argv.includes("POST") || !process.argv.includes("repos/example/demo/pulls") || !process.argv.includes("base=main") || ${fail})process.exit(1);
@@ -1592,6 +1647,279 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
   }
   const submit = (action: object, commandId = randomUUID()) =>
     post({ hostId, commandId, action });
+  it("recognizes only direct push instructions, never surrounding text", () => {
+    for (const text of [
+      "push",
+      "Please commit and push.",
+      "make the commit and push",
+      "push and watch checks",
+      "go ahead and push it",
+      "push it, then monitor CI",
+    ])
+      expect(pushRequest(text), text).toBe("push");
+    for (const text of [
+      "please fix and push",
+      "fix CI and push",
+      "fix it, then commit and push",
+    ])
+      expect(pushRequest(text), text).toBe("fix");
+    for (const text of [
+      "don't push",
+      "push notifications",
+      "push and pop",
+      "please fix and push notifications",
+      "I recommend push",
+      "push it?",
+      "push to main",
+      "push to PR #17",
+      "do not push",
+      "push and merge",
+      "fix and push if necessary",
+      "should I push?",
+      "review this PR that says push",
+    ])
+      expect(pushRequest(text), text).toBeUndefined();
+  });
+  it("fast-forwards just the linked PR once from the approved tree, leaving other edits alone", async () => {
+    const { git, bare, pathFor, calls, proof, change } = await result(
+      false,
+      true,
+    );
+    const target = (await get(pathFor)).issue.target;
+    const commandId = randomUUID(),
+      action = {
+        kind: "follow-up",
+        target,
+        instructions: "please commit and push",
+      };
+    const response = await submit(action, commandId);
+    expect(response.body.message).toBeUndefined();
+    expect(response.body.state).toBe("applied");
+    check("Receipt", response.body);
+    expect(response.body.summary).toContain("Pushed");
+    const commit = git("--git-dir=" + bare, "rev-parse", "pr-7");
+    expect(git("rev-parse", commit + "^")).toEqual(git("rev-parse", "main"));
+    expect(git("rev-parse", commit + "^{tree}")).toBe(proof.tree);
+    expect(git("show", ":notes.txt")).toBe("private draft");
+    expect(stored(dir, change).metadata.workgraphd_delivery_commit).toBe(
+      commit,
+    );
+    expect((await submit(action, commandId)).body).toEqual(response.body);
+    expect(calls()).toEqual(["ls-remote", "push"]);
+  });
+  it.each([true, false])(
+    "honors signing for a linked PR and preserves a signed local tip (signed=%s)",
+    async (signed) => {
+      const { git, bare, change, pathFor, calls, proof } = await result(
+        false,
+        true,
+      );
+      const key = path.join(tmp.root, "sign-pr");
+      execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+      git("config", "commit.gpgSign", "true");
+      git("config", "gpg.format", "ssh");
+      git("config", "user.signingkey", key);
+      const signers = path.join(tmp.root, "signers");
+      fs.writeFileSync(
+        signers,
+        "dev@example.com " + fs.readFileSync(key + ".pub", "utf8"),
+      );
+      git("config", "gpg.ssh.allowedSignersFile", signers);
+      const parent = git("rev-parse", "main");
+      const local = git(
+        "commit-tree",
+        signed ? "-S" : "--no-gpg-sign",
+        proof.tree,
+        "-p",
+        parent,
+        "-m",
+        "Ready to review",
+      );
+      // Pi's proof commit is private. Its first parent is the checkout HEAD.
+      const snapshot = git(
+        "commit-tree",
+        "--no-gpg-sign",
+        proof.tree,
+        "-p",
+        local,
+        "-m",
+        "internal snapshot",
+      );
+      sql(
+        dir,
+        "UPDATE issues SET metadata=json_set(metadata,'$.workgraph_result_commit','" +
+          snapshot +
+          "') WHERE id='" +
+          change +
+          "'",
+      );
+      const push = async () =>
+        submit({
+          kind: "follow-up",
+          target: (await get(pathFor)).issue.target,
+          instructions: "please commit and push",
+        });
+      if (!signed) {
+        git("config", "user.signingkey", key + "-missing");
+        const refused = await push();
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.message).toContain("signed commit");
+        expect(calls()).toEqual([]);
+        git("config", "user.signingkey", key);
+      }
+      const ok = await push();
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      const published = git("-C", bare, "rev-parse", "pr-7");
+      expect(published === local).toBe(signed);
+      expect(published).not.toBe(snapshot);
+      expect(git("-C", bare, "rev-parse", "pr-7^")).toEqual(parent);
+      expect(git("-C", bare, "rev-parse", "pr-7^{tree}")).toBe(proof.tree);
+      git(
+        "-C",
+        bare,
+        "-c",
+        "gpg.ssh.allowedSignersFile=" + signers,
+        "verify-commit",
+        "pr-7",
+      );
+      expect(calls()).toEqual(["ls-remote", "push"]);
+    },
+  );
+  it("does not push to a moved PR, fork, default branch or failed review", async () => {
+    const { calls, pathFor, stamp, proof } = await result(false, true);
+    const overrides = path.join(tmp.root, "head.json");
+    for (const update of [
+      { headRefOid: "c".repeat(40) },
+      { headRepositoryOwner: { login: "someone" } },
+      { headRefName: "main" },
+      { state: "CLOSED" },
+    ]) {
+      fs.writeFileSync(overrides, JSON.stringify(update));
+      const target = (await get(pathFor)).issue.target;
+      const response = await submit({
+        kind: "follow-up",
+        target,
+        instructions: "push",
+      });
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+    }
+    fs.unlinkSync(overrides);
+    stamp({ ...proof, check: "failed" });
+    const target = (await get(pathFor)).issue.target;
+    const response = await submit({
+      kind: "follow-up",
+      target,
+      instructions: "push",
+    });
+    expect(response.status).toBe(409);
+    expect(calls()).toEqual([]);
+  });
+  it("queues a requested push on active work without interrupting it, and waits for review", async () => {
+    const { change, pathFor, calls } = await result(false, true);
+    const phase = (status: string, phase: string) =>
+      sql(
+        dir,
+        "UPDATE issues SET status='" +
+          status +
+          "',metadata=json_set(metadata,'$.workgraph_phase','" +
+          phase +
+          "'),updated_at=datetime('now') WHERE id='" +
+          change +
+          "'",
+      );
+    phase("in_progress", "implementing");
+    const target = (await get(pathFor)).issue.target;
+    const commandId = randomUUID();
+    const queued = await submit(
+      { kind: "follow-up", target, instructions: "push and watch checks" },
+      commandId,
+    );
+    expect(queued.body.summary, JSON.stringify(queued.body)).toContain(
+      "Push queued",
+    );
+    expect(stored(dir, change).metadata.workgraph_phase).toBe("implementing");
+    expect(calls()).toEqual([]);
+    phase("closed", "accepted");
+    await vi.waitFor(
+      async () => {
+        await get("/work");
+        expect(stored(dir, change).metadata.workgraph_delivery).toBe(
+          "published",
+        );
+      },
+      { timeout: 6500, interval: 150 },
+    );
+    expect(calls()).toEqual(["ls-remote", "push"]);
+  }, 10000);
+  it("binds fix and push to the new run and cancels delivery without starting another run", async () => {
+    const { change, pathFor, calls } = await result(false, true);
+    const id = randomUUID();
+    const act = async (instructions: string, key = randomUUID()) => {
+      const { issue } = await get(pathFor);
+      return submit(
+        { kind: "follow-up", target: issue.target, instructions },
+        key,
+      );
+    };
+    const fixed = await act("please fix and push", id);
+    expect(fixed.status, JSON.stringify(fixed.body)).toBe(200);
+    const started = stored(dir, change);
+    expect(started.metadata.workgraphd_push_request).toBe(id);
+    expect(started.metadata.workgraph_phase).toBe("ready");
+    expect((await get(pathFor)).issue.pushStatus).toContain("Push queued");
+    expect(calls()).toEqual([]);
+    const canceled = await act("cancel push");
+    expect(canceled.status, JSON.stringify(canceled.body)).toBe(200);
+    expect(canceled.body.summary).toContain("Push canceled");
+    const next = stored(dir, change);
+    expect(next.metadata.workgraphd_push_request).toBe("");
+    expect(next.metadata.workgraph_followup_at).toBe(
+      started.metadata.workgraph_followup_at,
+    );
+    expect(next.description).toBe(started.description);
+    expect((await get(pathFor)).issue.pushStatus).toBeUndefined();
+    expect(calls()).toEqual([]);
+  });
+
+  it("refuses a queued push if the PR moved, keeping the result available", async () => {
+    const { change, pathFor, calls } = await result(false, true);
+    const phase = (status: string, phase: string) =>
+      sql(
+        dir,
+        "UPDATE issues SET status='" +
+          status +
+          "',metadata=json_set(metadata,'$.workgraph_phase','" +
+          phase +
+          "'),updated_at=datetime('now') WHERE id='" +
+          change +
+          "'",
+      );
+    phase("in_progress", "implementing");
+    const target = (await get(pathFor)).issue.target;
+    const id = randomUUID();
+    const queued = await submit(
+      { kind: "follow-up", target, instructions: "commit and push" },
+      id,
+    );
+    expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+    fs.writeFileSync(
+      path.join(tmp.root, "head.json"),
+      JSON.stringify({ headRefOid: "e".repeat(40) }),
+    );
+    phase("closed", "accepted");
+    await vi.waitFor(
+      async () => {
+        await get("/work");
+        expect((await get("/commands/" + id)).state).toBe("rejected");
+      },
+      { timeout: 6500, interval: 150 },
+    );
+    const issue = (await get(pathFor)).issue;
+    expect(issue.pushStatus).toMatch(/changed/i);
+    expect(stored(dir, change).metadata.workgraph_delivery).toBe("manual");
+    expect(calls()).toEqual([]);
+  });
+
   it("previews locally and publishes the exact reviewed tree once, only after confirmation", async () => {
     const { git, bare, change, legacy, pathFor, calls } = await result();
     const snapshot = await get("/work");
