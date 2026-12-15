@@ -41,7 +41,13 @@ const cli = fileURLToPath(new URL("../../bin/workgraphd", import.meta.url));
 function start(active = false, env: NodeJS.ProcessEnv = {}) {
   const child = spawn(
     process.execPath,
-    [cli, "serve", active ? "--active" : "--observer"],
+    [
+      "--import",
+      path.join(tmp.root, "test-capacity.mjs"),
+      cli,
+      "serve",
+      active ? "--active" : "--observer",
+    ],
     {
       env: {
         ...process.env,
@@ -101,6 +107,21 @@ function check(schema: string, body: unknown) {
 beforeEach(async () => {
   tmp = scratch();
   dir = tmp.repo("demo");
+  // Integration runs should not depend on CPU use by other Vitest workers.
+  // A file switch exercises both pressure and recovery in the real queue.
+  fs.writeFileSync(
+    path.join(tmp.root, "test-capacity.mjs"),
+    `
+    import os from "node:os";
+    import fs from "node:fs";
+    let tick=0;
+    os.cpus=()=>[{times:{user:++tick,idle:tick*9,sys:0,nice:0,irq:0}}];
+    os.availableParallelism=()=>14;
+    os.totalmem=()=>1000;
+    process.constrainedMemory=()=>0;
+    process.availableMemory=()=>fs.existsSync(${JSON.stringify(path.join(tmp.root, "busy"))})?150:350;
+  `,
+  );
   const listener = createServer();
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");
@@ -2209,7 +2230,7 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
   });
 });
 
-describe("host tasks", () => {
+describe("host tasks", { timeout: 15_000 }, () => {
   function mockPi() {
     fs.writeFileSync(
       path.join(tmp.root, "pi"),
@@ -2246,7 +2267,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
   const submit = (action: object, commandId = randomUUID()) =>
     post({ hostId, commandId, action });
   const waitFor = async (id: string, state: string) => {
-    for (let i = 0; i < 80; i++) {
+    // A fresh request can be behind several half-second worker launches.
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
       const item = await get("/projects/tasks/issues/" + id);
       if (item.issue?.task?.state === state) {
         check("Detail", item);
@@ -2254,7 +2277,10 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
       }
       await wait(30);
     }
-    throw Error("Task never became " + state);
+    const last = (await get("/projects/tasks/issues/" + id)).issue;
+    throw Error(
+      `Task ${id} never became ${state}. Last state ${JSON.stringify(last?.task)}. ${last?.attention?.summary ?? ""}`,
+    );
   };
   it("records private results, decisions, dependencies, follow-ups and tool events across restart", async () => {
     mockPi();
