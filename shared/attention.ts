@@ -78,6 +78,14 @@ export function attentionFor(issue: Issue, now: number): AttentionKind | null {
   const column = columnForIssue(issue);
   // A merged pull request ends the card, whatever the card waited for.
   if (column === "done" && isMerged(issue)) return null;
+  // Explicitly keeping a result local ends the operator's Inbox reminder
+  // even if its linked pull request remains open.
+  if (
+    column === "done" &&
+    issue.status === "closed" &&
+    issue.metadata.workgraph_delivery === "kept"
+  )
+    return null;
   if (pendingDecision(issue)) return "decision";
   if (column === "draft") return isHalted(issue) ? "halted" : "draft";
   if (issue.phase === "plan_review") return "plan";

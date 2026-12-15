@@ -33,6 +33,10 @@ Delivery honors `commit.gpgSign` in the original checkout, including repository-
 
 On an existing project PR, `workg push REF` or an explicit `commit and push` follow-up grants the host permission to fast-forward that PR’s exact head. A request during implementation waits for successful verification and independent review. `fix and push` starts the fix and requests publication. Use `cancel push` to withdraw a pending request. The worker keeps its changes local. The host checks the verified tree, target repository and branch, ancestry and remote head before updating GitHub. A changed head, fork, default branch or missing proof blocks publication. Slack reactions cannot grant a push. A new PR uses the delivery preview.
 
+### Local archive
+
+The v1 `close` action archives a result on the host. An unclaimed, escalated failure or a confirmed halt can be archived without changing its original phase or recording a successful check. The host retains the checkout and linked PR. An open PR alone does not bring an explicitly archived result back to the Inbox. Check the card's current actions before submitting. An active lease, unanswered decision or unconfirmed cancellation on stopped work requires separate handling.
+
 ### Workspace search
 
 Run `workg workspaces add ~/Developer/platform --name "acme monorepo"` to name a trusted Git checkout without subscribing. Use `workg workspaces` to list names or `workg workspaces remove "acme monorepo"` to forget a name. The CLI uses the host's authenticated `/workspaces` read and versioned command API. The resolver reads `workspaces.json` beside the service profile at preview time. The default search roots are `~/Developer`, `~/src` and `~/code`.

@@ -183,6 +183,76 @@ afterEach(async () => {
   await stop();
   tmp.cleanup();
 });
+it("archives failed and halted work but protects live runs and open decisions", async () => {
+  const link = "https://github.com/example/demo/pull/33";
+  const metadata = {
+    workgraph_lifecycle_version: 1,
+    workgraph_phase: "escalated",
+    workgraph_followup_pr_url: link,
+    workgraph_followup_at: "2026-01-10T12:00:00Z",
+    workgraph_workspace_run_id: "original-run",
+    workgraph_delivery: "manual",
+  };
+  const failed = seed(dir, { status: "blocked", metadata });
+  const stopped = seed(dir, {
+    metadata: { ...metadata, workgraph_phase: "draft", workgraph_halted: true },
+  });
+  const live = seed(dir, {
+    status: "blocked",
+    metadata: {
+      ...metadata,
+      lease_holder: "run/still-active",
+      lease_epoch: 2,
+      lease_expires_at: "2099-01-01T00:00:00Z",
+    },
+  });
+  const uncertain = seed(dir, {
+    metadata: {
+      ...metadata,
+      workgraph_phase: "draft",
+      workgraph_halted: true,
+      workgraph_halt_unconfirmed: true,
+    },
+  });
+  await up(true);
+  const card = async (ref: string) =>
+    (await get("/projects/demo/issues/" + ref)).issue;
+  const close = (target: any) =>
+    post({
+      hostId,
+      commandId: randomUUID(),
+      action: { kind: "close", target },
+    });
+  for (const ref of [live, uncertain, id, plan]) {
+    const row = await card(ref);
+    expect(row.actions).not.toContain("close");
+    expect((await close(row.target)).status).toBe(409);
+  }
+  for (const ref of [failed, stopped]) {
+    const row = await card(ref);
+    expect(row.actions).toContain("close");
+    expect((await close(row.target)).status).toBe(200);
+    expect((await close(row.target)).status).toBe(409);
+    expect(stored(dir, ref)).toMatchObject({
+      status: "closed",
+      metadata: {
+        workgraph_delivery: "kept",
+        workgraph_workspace_run_id: "original-run",
+        workgraph_followup_pr_url: link,
+        workgraph_phase: ref === failed ? "escalated" : "draft",
+      },
+    });
+    expect(
+      (await get("/work")).issues.some((i: any) => i.target.issueId === ref),
+    ).toBe(false);
+    const saved = await card(ref);
+    expect(saved.displayState).toBe("done");
+    expect(saved.attention).toBeUndefined();
+    expect(saved.actions).not.toContain("deliver");
+    expect(saved.actions).toContain("follow-up");
+  }
+});
+
 describe("implementation reports", () => {
   function report() {
     const folder = path.join(
@@ -1668,6 +1738,26 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
   }
   const submit = (action: object, commandId = randomUUID()) =>
     post({ hostId, commandId, action });
+  it("keeps an explicitly archived result out of the Inbox while the PR stays open", async () => {
+    const { change, pathFor, calls } = await result(false, true);
+    const { issue } = await get(pathFor);
+    expect(issue.attention.kind).toBe("verified");
+    const effects = calls();
+    expect((await submit({ kind: "close", target: issue.target })).status).toBe(
+      200,
+    );
+    expect(
+      (await get("/work")).issues.some((i: any) => i.target.issueId === change),
+    ).toBe(false);
+    const archived = (await get(pathFor)).issue;
+    expect(archived.displayState).toBe("done");
+    expect(archived.attention).toBeUndefined();
+    expect(archived.pullRequest.url).toBe(
+      "https://github.com/example/demo/pull/7",
+    );
+    expect(calls()).toEqual(effects);
+  });
+
   it("recognizes only direct push instructions, never surrounding text", () => {
     for (const text of [
       "push",

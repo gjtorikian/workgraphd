@@ -18,7 +18,7 @@ import { promisify } from "node:util";
 import { attentionFor, nextStep } from "../../shared/attention.ts";
 import { columnForIssue, isMerged } from "../../shared/columns.ts";
 import { repoRuns, needsLaunch } from "../../shared/board/work.ts";
-import { haltUnconfirmed } from "../../shared/control.ts";
+import { haltUnconfirmed, isHalted } from "../../shared/control.ts";
 import { executionForIssue, executionView } from "../../shared/execution.ts";
 import { pendingDecision } from "../../shared/decision.ts";
 import {
@@ -141,7 +141,15 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
     } catch {
       /* Guard controls availability. */
     }
-  if (i.phase === "accepted" && !i.lease?.holder && i.status !== "closed")
+  // An archive keeps failure evidence and the checkout. Never use it to
+  // cancel an active claim, answer a question or approve a plan.
+  if (
+    !i.lease?.holder &&
+    i.status !== "closed" &&
+    (i.phase === "accepted" ||
+      (i.status === "blocked" && i.phase === "escalated") ||
+      (i.status === "open" && i.phase === "draft" && isHalted(i)))
+  )
     a.push("close");
   if (i.phase === "plan_review" && plan && !i.lease?.holder) {
     a.push("reject-plan");

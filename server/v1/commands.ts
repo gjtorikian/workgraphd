@@ -838,14 +838,25 @@ export class Commands {
       atomic(cwd, () => {
         guard();
         if (k === "close") {
-          if (waitingForDelivery(issue)) {
+          if (waitingForDelivery(issue) || issue.phase !== "accepted") {
+            // Only a completed manual result or an idle stopped issue has
+            // this action. Keep the original phase, proof and workspace.
             patchIssue(
               cwd,
               id,
               {
+                ...(issue.status === "closed"
+                  ? {}
+                  : { fields: { status: "closed" } }),
                 metadata: {
                   workgraph_delivery: "kept",
                   workgraphd_command: r.commandId,
+                  ...(issue.metadata.workgraph_halted
+                    ? { workgraph_halted: false }
+                    : {}),
+                  ...(issue.metadata.workgraphd_push_request
+                    ? { workgraphd_push_request: "" }
+                    : {}),
                 },
               },
               uiActor(),
