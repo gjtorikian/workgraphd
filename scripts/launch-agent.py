@@ -9,6 +9,7 @@ parser.add_argument('--state',required=True)
 parser.add_argument('--port',default='4520',type=int)
 parser.add_argument('--active',action='store_true')
 parser.add_argument('--dotnet-root',help='Absolute path to a .NET SDK installation for Workgraph checks')
+parser.add_argument('--rustup-bin', help='Absolute directory with the rustup, cargo and rustc proxies')
 a=parser.parse_args()
 if a.active and a.port!=4517:
     parser.error("Active cutover uses port 4517")
@@ -34,6 +35,17 @@ if a.dotnet_root is not None:
         parser.error('Cannot run dotnet --list-sdks under --dotnet-root')
     if probe.returncode or not probe.stdout.strip():
         parser.error('No usable .NET SDK under --dotnet-root. Check dotnet --list-sdks')
+if a.rustup_bin is not None:
+    if not os.path.isabs(a.rustup_bin) or os.pathsep in a.rustup_bin:
+        parser.error('--rustup-bin requires one absolute directory')
+    root = os.path.normpath(a.rustup_bin)
+    if not all(os.path.isfile(os.path.join(root, name)) and
+               os.access(os.path.join(root, name), os.X_OK)
+               for name in ('rustup', 'cargo', 'rustc')):
+        parser.error('Expected rustup, cargo and rustc executables under --rustup-bin')
+    # A version probe through cargo in a project can download a toolchain.
+    # Leave that to the check inside the chosen project.
+    env['PATH'] = root + os.pathsep + env['PATH']
 for key in ['PI_CODING_AGENT_DIR','WORKGRAPH_STORE','XDG_CONFIG_HOME','XDG_STATE_HOME']:
     if os.getenv(key):
         env[key]=os.environ[key]

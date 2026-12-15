@@ -55,6 +55,37 @@ function render(mode: string, port: string, ...extra: string[]) {
 }
 
 it.runIf(process.platform === "darwin")(
+  "puts rustup proxies first so project toolchain pins apply to checks",
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "rustup-"));
+    const using = (bin: string) =>
+      render("--active", "4517", "--rustup-bin", bin).EnvironmentVariables;
+    try {
+      expect(() => using("relative")).toThrow("one absolute directory");
+      expect(() => using(root + ":/bin")).toThrow("one absolute directory");
+      expect(() => using(root)).toThrow("Expected rustup, cargo and rustc");
+      for (const tool of ["rustup", "cargo", "rustc"]) {
+        const file = join(root, tool);
+        writeFileSync(file, "#!/bin/sh\necho pinned\n");
+        chmodSync(file, 0o700);
+      }
+      const env = using(root);
+      expect(env.PATH).toBe(
+        root + ":" + render("--active", "4517").EnvironmentVariables.PATH,
+      );
+      expect(
+        execFileSync("/bin/sh", ["-c", "cargo --version"], {
+          env,
+          encoding: "utf8",
+        }).trim(),
+      ).toBe("pinned");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.runIf(process.platform === "darwin")(
   "places the chosen .NET SDK before a runtime on the service path",
   () => {
     const root = mkdtempSync(join(tmpdir(), "workgraph sdk "));
