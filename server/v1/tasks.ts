@@ -260,6 +260,37 @@ export class Tasks {
       return url ? [url] : [];
     });
   }
+  mergedWorktrees() {
+    return this.all(true)
+      .filter(
+        (t) =>
+          t.state === "delivered" &&
+          t.local?.published &&
+          this.cache?.get(t.local.published.url)?.state === "MERGED",
+      )
+      .map((t) => t.id);
+  }
+  worktreeSource(id: string) {
+    const t = this.get(id);
+    if (
+      t.state !== "delivered" ||
+      this.workflow?.id === id ||
+      !t.local?.published ||
+      !t.plan.paths[0]
+    )
+      return;
+    const root = privateRoot(id);
+    try {
+      return {
+        root,
+        source: t.plan.paths[0],
+        issue: privateIssue(id, t.local.issueId),
+        published: t.local.published,
+      };
+    } finally {
+      closeLocalWorkspace(root);
+    }
+  }
   patchReviews() {
     const counts = { completed: 0, failed: 0 };
     for (const task of this.all(true)) {

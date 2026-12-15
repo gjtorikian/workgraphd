@@ -7,6 +7,7 @@
 // MUST stay first: everything below may read process.env at import time.
 import { profile, release, validate, insideSandbox } from "./admin.ts";
 import { Tasks } from "./v1/tasks.ts";
+import { Worktrees } from "./v1/worktrees.ts";
 import { Briefs } from "./v1/brief.ts";
 import { TASKS } from "./v1/taskPlan.ts";
 import { Journal } from "./v1/journal.ts";
@@ -119,6 +120,8 @@ const journal = new Journal(
   (change) => {
     transportV1.change(change);
     if (change.topic === "work" && !draining) view.briefs?.schedule();
+    if (change.topic === "work" && change.projectId === TASKS)
+      view.worktrees?.evaluate(TASKS);
   },
   metadataOnly,
 );
@@ -154,6 +157,7 @@ const store = new ProjectStore(
     autoReview.evaluate(projectId);
     mergeCheck.evaluate(projectId);
     outcomes.evaluate(projectId);
+    view.worktrees?.evaluate(projectId);
   },
   (issue) => {
     const ref = issuePullRequest(issue);
@@ -295,7 +299,12 @@ const pullRequestPoller = createPullRequestPoller({
       if (id === TASKS && view.tasks) {
         if (view.tasks.linkedPulls().length)
           journal.change({ topic: "work", projectId: TASKS });
-      } else store.pullRequestsChanged(id);
+      } else {
+        store.pullRequestsChanged(id);
+        // Revisit a previously locked or dirty checkout even when the
+        // cached merge did not change. No extra GitHub calls.
+        view.worktrees?.evaluate(id);
+      }
     },
   }),
 });
@@ -405,8 +414,15 @@ async function main(): Promise<void> {
   view.init();
   if (active && !reviewSession && !registry.get(TASKS))
     view.tasks = new Tasks(journal, registry, triage, pullRequests);
-  if (active && !reviewSession)
-    view.refreshPulls = () => pullRequestPoller.pollOnce();
+  if (active && !reviewSession) {
+    view.worktrees = new Worktrees(view, () =>
+      transportV1.change({ topic: "work" }),
+    );
+    view.refreshPulls = async () => {
+      await pullRequestPoller.pollOnce();
+      await view.worktrees?.idle();
+    };
+  }
   identity.bind();
   if (active && !reviewSession) {
     // A review that was queued or running when the last server stopped is not
@@ -432,6 +448,7 @@ async function main(): Promise<void> {
     pullRequestPoller.start();
   }
   view.tasks?.start();
+  if (view.tasks) view.worktrees?.evaluate(TASKS);
   if (active && !reviewSession) {
     view.briefs = new Briefs(view);
     journal.observe(() => view.briefs!.capture());
@@ -455,6 +472,7 @@ async function shutdown() {
   draining = true;
   automating = false;
   transportV1.stop();
+  const stoppingCleanup = view.worktrees?.stop();
   const stoppingTasks = view.tasks?.stop();
   http.close();
   autoRun.stop();
@@ -465,7 +483,7 @@ async function shutdown() {
   );
   await Promise.race([
     deadline,
-    Promise.allSettled([...commands.inFlight, stoppingTasks]),
+    Promise.allSettled([...commands.inFlight, stoppingTasks, stoppingCleanup]),
   ]);
   await Promise.race([
     deadline,

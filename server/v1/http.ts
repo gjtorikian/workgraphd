@@ -243,13 +243,16 @@ export function api(app: Express, v: View, c: Commands) {
     }
     res.json({ hostId, choices: await planTasks(v.registry, request) });
   });
-  r.get("/projects/:p/issues/:i", (req, res) =>
-    res.json(
-      req.params.p === TASKS && v.tasks
-        ? v.tasks.detail(req.params.i)
-        : v.detail(req.params.p, req.params.i),
-    ),
-  );
+  r.get("/projects/:p/issues/:i", (req, res) => {
+    const { p, i } = req.params;
+    const detail = p === TASKS && v.tasks ? v.tasks.detail(i) : v.detail(p, i);
+    res.json({
+      ...detail,
+      ...(detail.issue.pullRequest?.state === "MERGED"
+        ? v.worktrees?.detail(p, i, detail.workspace)
+        : {}),
+    });
+  });
   r.get("/projects/:p/issues/:i/delivery", (req, res) => {
     if (!v.active || v.reviewSession)
       throw new HttpError(403, "Delivery requires the active host.");

@@ -99,6 +99,14 @@ See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-u
 
 `workg discover` uses the host's GitHub CLI account for a one-time search. It filters up to 100 recent results in each category to registered GitHub origins and reports limits and partial failures. Discovery never imports work. `workg status` includes last contact from a Slack adapter that identifies itself with `X-Workgraph-Client: slack` on an authenticated Inbox read. This timestamp resets at restart.
 
+### Worktrees after a merge
+
+The active host checks for a clean implementation checkout when it observes a merged delivery, including cached merges at startup. This covers subscribed projects and private implementation tasks. A PR imported for review, a closed PR without a merge and a local result awaiting publication each leave files in place. Observer and temporary PR sessions perform no cleanup.
+
+The host verifies the delivery URL and commit, accepted tree, issue and run identity, Pi manifest, Git registration, branch and checkout path. It skips active work, locks, hidden index entries, submodules, edits, untracked files and ignored files. A delivered tree may still have staged changes because publishing uses the reviewed Git tree. Those files stay put. Run `workg show REF` to see the latest cleanup result. The next linked PR check retries skipped checkouts. Use `workg prs --refresh` for an immediate check.
+
+Removal uses `git worktree remove` without force. The source checkout, private task base, branch, issue history and manifest remain. A receipt beside `workspace.json` pins the retained commit for a later Pi follow-up. Install the matching pi-workgraph adapter with the host to support reattachment. Back up the receipt with the manifest.
+
 ### Move an existing board to the active service
 
 1. Stop intake and the Slack scheduler. Drain the old server, disable its restarter and stop the observer. Record intentional coordinator stops. Only one supervisor may own the stores.

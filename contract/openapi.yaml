@@ -662,6 +662,13 @@ components:
         planning: { type: string }
         review: { type: string }
         workspace: { type: string }
+        worktreeCleanup:
+          type: object
+          description: Local checkout disposition after a confirmed merge. Branches and issue history are retained.
+          required: [state, reason]
+          properties:
+            state: { type: string, enum: [removed, kept, missing] }
+            reason: { type: string }
         result: { type: string }
         turns: { type: array, items: { type: object } }
         executions: { type: array, items: { $ref: '#/components/schemas/Execution' } }

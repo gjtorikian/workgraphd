@@ -8,6 +8,7 @@ import { TASKS } from "./taskPlan.ts";
 import { linkedPull, pullSummary } from "./pulls.ts";
 import type { Tasks } from "./tasks.ts";
 import type { Briefs } from "./brief.ts";
+import type { Worktrees } from "./worktrees.ts";
 import { repository } from "./projects.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -158,6 +159,7 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
 export class View {
   tasks?: Tasks;
   briefs?: Briefs;
+  worktrees?: Worktrees;
   refreshPulls?: () => Promise<void>;
   repos = new Map<string, string>();
   registrations = new Map<string, string>();

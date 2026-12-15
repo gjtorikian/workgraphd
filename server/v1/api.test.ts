@@ -1,5 +1,6 @@
 import { it, expect, beforeEach, afterEach, describe } from "vitest";
 import { scratch, seed, stored, type Scratch } from "../testStore.ts";
+import { retained } from "../fixtures/retained.ts";
 import { Journal, hash } from "./journal.ts";
 import { Observer, eventsOf } from "./observer.ts";
 import { validator } from "./commands.ts";
@@ -152,6 +153,137 @@ beforeEach(async () => {
 afterEach(async () => {
   await stop();
   tmp.cleanup();
+});
+describe("post-merge worktrees", () => {
+  async function refresh() {
+    const res = await fetch(base + "/pull-requests/refresh", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ hostId }),
+    });
+    expect(res.ok).toBe(true);
+    await res.json();
+  }
+  it("waits for a merge, skips ignored files, retries without another GitHub call and remembers the retained branch", async () => {
+    const { target, observed, git, branch } = retained(dir, tmp.root);
+    const { checkout, issueId } = target;
+    const route = "/projects/demo/issues/" + issueId;
+    const env = { XDG_STATE_HOME: tmp.root, PWUI_GH_POLL_MS: "600000" };
+    await up(false, env);
+    expect((await get(route)).workspace).toBe(checkout);
+    await stop();
+    expect(fs.existsSync(checkout)).toBe(true);
+    fs.writeFileSync(
+      path.join(tmp.root, "pull-requests.json"),
+      JSON.stringify({ pullRequests: [] }),
+    );
+    const gh = path.join(tmp.root, "gh");
+    const reply = (state: string) =>
+      fs.writeFileSync(
+        gh,
+        "#!/bin/sh\necho '" +
+          JSON.stringify({
+            ...observed,
+            state,
+            mergedAt: state === "MERGED" ? observed.mergedAt : null,
+            headRefOid: target.commit,
+          }) +
+          "'\n",
+      );
+    reply("CLOSED");
+    await up(true, env);
+    await refresh();
+    const before = await get(route);
+    expect(before.issue.pullRequest.state).toBe("CLOSED");
+    expect(before.worktreeCleanup).toBeUndefined();
+    fs.writeFileSync(path.join(checkout, ".env"), "keep me");
+    reply("MERGED");
+    await refresh();
+    const kept = await get(route);
+    check("Detail", kept);
+    expect(kept.worktreeCleanup).toMatchObject({
+      state: "kept",
+      reason: "Ignored files present.",
+    });
+    expect(kept.workspace).toBe(checkout);
+    expect(fs.readFileSync(path.join(checkout, ".env"), "utf8")).toBe(
+      "keep me",
+    );
+    fs.unlinkSync(path.join(checkout, ".env"));
+    fs.writeFileSync(
+      gh,
+      "#!/bin/sh\ntouch '" + tmp.root + "/unexpected-call'\nexit 1\n",
+    );
+    await refresh();
+    const done = await get(route);
+    check("Detail", done);
+    expect(done.worktreeCleanup.state).toBe("removed");
+    expect(done.workspace).toBeUndefined();
+    expect(fs.existsSync(checkout)).toBe(false);
+    expect(git("rev-parse", branch)).toBe(target.commit);
+    expect(stored(dir, issueId).status).toBe("closed");
+    expect(fs.existsSync(path.join(tmp.root, "unexpected-call"))).toBe(false);
+    await stop();
+    await up(true, { ...env, PWUI_GH_POLL_MS: "0" });
+    await refresh();
+    expect((await get(route)).worktreeCleanup).toEqual(done.worktreeCleanup);
+  }, 15000);
+  it("retains the private task base, store and source while removing only its nested worktree", async () => {
+    const taskId = "t-123456789ab",
+      state = path.join(tmp.root, "state");
+    const root = tmp.repo("state/tasks/" + taskId + "/checkout");
+    const { target, git, branch } = retained(root, tmp.root);
+    const source = tmp.repo("source");
+    committed(source)(
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/example/demo.git",
+    );
+    git("remote", "remove", "origin");
+    const j = new Journal(path.join(state, "state.db"), () => {});
+    j.db.exec(
+      "CREATE TABLE host_tasks(id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+    );
+    j.db.prepare("INSERT INTO host_tasks VALUES (?,?)").run(
+      taskId,
+      JSON.stringify({
+        id: taskId,
+        plan: {
+          mode: "workflow",
+          paths: [source],
+          description: "Private task",
+        },
+        state: "delivered",
+        closed: false,
+        revision: 1,
+        local: {
+          issueId: target.issueId,
+          workspace: target.checkout,
+          published: { url: target.url, commit: target.commit },
+        },
+        turns: [
+          {
+            at: new Date().toISOString(),
+            run: "original",
+            input: "Implement",
+            output: target.url,
+          },
+        ],
+      }),
+    );
+    j.close();
+    await up(true, { XDG_STATE_HOME: tmp.root, PWUI_GH_POLL_MS: "0" });
+    await refresh();
+    const detail = await get("/projects/tasks/issues/" + taskId);
+    expect(detail.worktreeCleanup).toMatchObject({ state: "removed" });
+    expect(detail.workspace).toBeUndefined();
+    expect(fs.existsSync(target.checkout)).toBe(false);
+    expect(fs.existsSync(path.join(source, "notes.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(root, "file.txt"))).toBe(true);
+    expect(git("rev-parse", branch)).toBe(target.commit);
+    expect(stored(root, target.issueId).status).toBe("closed");
+  });
 });
 describe("boot and control", () => {
   it("accepts only a minimal private Slack heartbeat on the active host", async () => {

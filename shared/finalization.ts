@@ -2,6 +2,7 @@ export function finalizationReceipt(metadata: Record<string, unknown>): {
   summary?: string;
   prUrl?: string;
   branch?: string;
+  commit?: string;
 } {
   try {
     const raw = metadata.workgraph_finalization_result;
@@ -17,6 +18,8 @@ export function finalizationReceipt(metadata: Record<string, unknown>): {
       summary: typeof value.summary === "string" ? value.summary : undefined,
       branch:
         typeof value.data?.branch === "string" ? value.data.branch : undefined,
+      commit:
+        typeof value.data?.commit === "string" ? value.data.commit : undefined,
       prUrl,
     };
   } catch {
