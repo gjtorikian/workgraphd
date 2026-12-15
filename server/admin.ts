@@ -4,7 +4,12 @@ import path from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { coerceFile, registryPath, Registry } from "./registry.ts";
+import {
+  coerceFile,
+  registryPath,
+  Registry,
+  type RegistryEntry,
+} from "./registry.ts";
 import { findDatabase, SCHEMA_VERSION } from "./store.ts";
 import { mimeForName, writeAttachment } from "./attachments.ts";
 const config = path.dirname(registryPath());
@@ -82,10 +87,23 @@ export function validate(file = registryPath(), active = false) {
     throw Error(
       "Registry would lose data during load. Check the schema and project settings.",
     );
+  validateProjects(data.projects, active);
+  return data;
+}
+export function insideSandbox(root: string) {
+  const sandbox = process.env.WORKGRAPHD_SANDBOX;
+  return (
+    !!sandbox &&
+    [root, findDatabase(root) || root].every((file) =>
+      fs.realpathSync(file).startsWith(fs.realpathSync(sandbox) + path.sep),
+    )
+  );
+}
+export function validateProjects(projects: RegistryEntry[], active: boolean) {
   const ids = new Set(),
     paths = new Set(),
     stores = new Set();
-  for (const p of data.projects) {
+  for (const p of projects) {
     if (!/^[^\s/\x00-\x1f]+$/.test(p.id) || ids.has(p.id))
       throw Error("Invalid or duplicate project ID");
     ids.add(p.id);
@@ -118,7 +136,6 @@ export function validate(file = registryPath(), active = false) {
       }
     }
   }
-  return data;
 }
 export async function admin(cmd: string, args: string[]) {
   const [sub, id, name] = args;

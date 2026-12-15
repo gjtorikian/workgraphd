@@ -60,6 +60,12 @@ launchctl bootout "gui/$(id -u)/com.workgraph.workgraphd"
 
 The agent writes service.log and service.err under the state directory. Reconnect via Rex after login. A service restart does not depend on the terminal staying open.
 
+### Daily operation on the active service
+
+See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) or run `workg guide`. Register trusted Git roots with `workg projects add .` while the host is running. Eligible local work may launch immediately. `workg projects remove NAME` requires confirmation and an idle project. It keeps the checkout and store. Both operations use authenticated v1 commands and receipts. The offline admin commands below are still available during maintenance.
+
+`workg discover` uses the host's GitHub CLI account for a one-time search. It filters up to 100 recent results in each category to registered GitHub origins and reports limits and partial failures. Discovery never imports work. `workg status` includes last contact from a Slack adapter that identifies itself with `X-Workgraph-Client: slack` on an authenticated Inbox read. This timestamp resets at restart.
+
 ### Move an existing board to the active service
 
 1. Stop intake and the Slack scheduler. Drain the old server, disable its restarter and stop the observer. Record intentional coordinator stops. Only one supervisor may own the stores.

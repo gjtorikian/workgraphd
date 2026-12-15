@@ -19,6 +19,21 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Meta' }
         default: { $ref: '#/components/responses/Error' }
+  /discover:
+    get:
+      operationId: discover
+      summary: Search GitHub for requested reviews and assigned issues on registered projects without importing them
+      parameters:
+        - in: query
+          name: kind
+          schema: { type: string, enum: [all, reviews, assigned], default: all }
+      responses:
+        '200':
+          description: Matching GitHub items and any search limits or partial failures
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Discovery' }
+        default: { $ref: '#/components/responses/Error' }
   /work:
     get:
       operationId: getWork
@@ -262,8 +277,26 @@ components:
         instanceId: { $ref: '#/components/schemas/Id' }
         apiMajor: { type: integer, const: 1 }
         serverVersion: { type: string }
+        slackLastSeen: { $ref: '#/components/schemas/Time' }
         capabilities: { type: array, items: { type: string }, uniqueItems: true }
         commands: { type: array, items: { type: string }, uniqueItems: true }
+    Discovery:
+      type: object
+      required: [hostId, items, warnings]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        warnings: { type: array, items: { type: string } }
+        items:
+          type: array
+          items:
+            type: object
+            required: [projectId, project, kind, url, title]
+            properties:
+              projectId: { $ref: '#/components/schemas/Id' }
+              project: { type: string }
+              kind: { enum: [reviews, assigned] }
+              url: { type: string, format: uri }
+              title: { type: string }
     Project:
       type: object
       required: [projectId, name, version, coordinator, autoPaused, stale]
@@ -453,6 +486,24 @@ components:
             - { $ref: '#/components/schemas/Merge' }
             - { $ref: '#/components/schemas/Delete' }
             - { $ref: '#/components/schemas/Coordinator' }
+            - { $ref: '#/components/schemas/ProjectAdd' }
+            - { $ref: '#/components/schemas/ProjectRemove' }
+    ProjectAdd:
+      type: object
+      additionalProperties: false
+      required: [kind, path]
+      properties:
+        kind: { const: project-add }
+        path: { type: string, minLength: 1, maxLength: 4096, description: Absolute or home-relative Git checkout root on the work host }
+    ProjectRemove:
+      type: object
+      additionalProperties: false
+      required: [kind, projectId, version, confirmed]
+      properties:
+        kind: { const: project-remove }
+        projectId: { $ref: '#/components/schemas/Id' }
+        version: { $ref: '#/components/schemas/Id' }
+        confirmed: { const: true }
     Create:
       type: object
       additionalProperties: false

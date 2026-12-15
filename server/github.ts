@@ -1,6 +1,5 @@
 /**
- * GitHub adapter. Everything here goes through the `gh` CLI, and all of it is
- * about a link somebody already has:
+ * GitHub adapter. Everything here goes through the `gh` CLI.
  *
  *  1. One pasted issue/PR link (`parseGithubUrl` + `fetchGithubUrlItems`),
  *     resolved to an importable item. This runs when an import is asked for —
@@ -16,8 +15,7 @@
  *     (`fetchPullRequestCommits`), read one time to grade the work that
  *     opened it (server/outcomes.ts).
  *
- * Nothing here lists a repository's issues or pull requests. Deciding what
- * work exists upstream, and when to bring it in, is not this tool's job.
+ *  5. Read-only discovery for the signed-in user, on explicit request.
  *
  * The subprocess seam is injectable (`setGhRunner`) because tests must never
  * spawn.
@@ -126,6 +124,29 @@ const defaultGhRunner: GhRunner = async (cwd, args) => {
 };
 
 let ghRunner: GhRunner = defaultGhRunner;
+
+// Search once per category rather than polling every repository. Only the
+// operator's own requests are fetched. The API filters them to known origins.
+export async function searchRequests(kind: "reviews" | "assigned") {
+  const reviews = kind === "reviews";
+  const output = await ghRunner(process.cwd(), [
+    "search",
+    reviews ? "prs" : "issues",
+    reviews ? "--review-requested=@me" : "--assignee=@me",
+    "--state=open",
+    "--sort=updated",
+    "--limit=100",
+    "--json",
+    "url,title",
+  ]);
+  const rows: unknown = JSON.parse(output);
+  if (
+    !Array.isArray(rows) ||
+    rows.some((r) => typeof r?.url !== "string" || typeof r?.title !== "string")
+  )
+    throw Error("Invalid GitHub search response");
+  return rows as { url: string; title: string }[];
+}
 
 /** Swap the gh runner (tests). Returns the previous one. */
 export function setGhRunner(next: GhRunner): GhRunner {

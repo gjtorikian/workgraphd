@@ -5,14 +5,12 @@
  * receipt, so there is no delta protocol to keep in sync.
  */
 // MUST stay first: everything below may read process.env at import time.
-import { profile, release, validate } from "./admin.ts";
+import { profile, release, validate, insideSandbox } from "./admin.ts";
 import { Journal } from "./v1/journal.ts";
 import { Observer } from "./v1/observer.ts";
 import { View } from "./v1/view.ts";
 import { Commands } from "./v1/commands.ts";
 import { transport, api } from "./v1/http.ts";
-import fs from "node:fs";
-import { findDatabase } from "./store.ts";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,14 +86,9 @@ if (
     throw Error("Expected one isolated review with an exact URL and revision");
 }
 if (active && (PORT !== 4517 || reviewSession)) {
-  const sandbox = process.env.WORKGRAPHD_SANDBOX;
   if (
-    !sandbox ||
-    !data.projects.every((p) =>
-      [p.path, findDatabase(p.path) || p.path].every((file) =>
-        fs.realpathSync(file).startsWith(fs.realpathSync(sandbox) + path.sep),
-      ),
-    )
+    !process.env.WORKGRAPHD_SANDBOX ||
+    !data.projects.every((p) => insideSandbox(p.path))
   )
     throw Error("Use port 4517 for cutover or an isolated WORKGRAPHD_SANDBOX");
 }

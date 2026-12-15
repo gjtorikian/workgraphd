@@ -23,6 +23,8 @@ import type { RunManager } from "../runs.ts";
 import type { Reviewer } from "../reviewer.ts";
 import { latestReviewNote } from "../reviewNotes.ts";
 import type { PrReviewStep } from "../../shared/steps.ts";
+import { projectIdFor } from "../registry.ts";
+import { checkoutPath, register, unregister } from "./projects.ts";
 import { View, planAt } from "./view.ts";
 import { clean, hash, type Receipt, type Target } from "./journal.ts";
 export const schemas = parse(
@@ -43,6 +45,7 @@ interface Action {
   kind: string;
   target?: Target;
   projectId?: string;
+  path?: string;
   decisionId?: string;
   instructions?: string;
   planId?: string;
@@ -114,7 +117,8 @@ export class Commands {
         );
       return this.lookup(commandId);
     }
-    const p = a.projectId ?? a.target!.projectId;
+    const root = a.kind === "project-add" ? checkoutPath(a.path!) : undefined;
+    const p = root ? projectIdFor(root) : (a.projectId ?? a.target!.projectId);
     const scope = hash(p, a.url ?? a.target?.issueId ?? a.kind);
     const receipt: Receipt = {
       hostId,
@@ -130,14 +134,31 @@ export class Commands {
       try {
         if (j.unknown().some((u) => u.scope === scope))
           conflict("Inspect unresolved command");
-        await this.perform(a, p, receipt, (pending = true) => {
-          external = pending;
-        });
+        if (root || a.kind === "project-remove") {
+          await withIssueControl(
+            "workgraphd-registry",
+            "membership",
+            async () => {
+              if (root) return register(this.view, root, receipt);
+              this.view.store.refresh(p);
+              if (this.view.project(p).stale)
+                throw new HttpError(503, "Store unavailable");
+              await unregister(this.view, p, a.version!, receipt);
+            },
+          );
+        } else
+          await this.perform(a, p, receipt, (pending = true) => {
+            external = pending;
+          });
         if (receipt.state === "pending") receipt.state = "applied";
         if (receipt.summary === "Accepted")
           receipt.summary =
             receipt.results.map((r) => r.outcome).join(", ") || "Applied";
-        if (this.view.status(p).autoPaused && a.kind !== "stop-coordinator")
+        if (
+          a.kind !== "project-remove" &&
+          this.view.status(p).autoPaused &&
+          a.kind !== "stop-coordinator"
+        )
           receipt.warnings.push(
             "Coordinator stopped. Start it explicitly to dispatch.",
           );

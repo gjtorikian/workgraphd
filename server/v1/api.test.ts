@@ -5,7 +5,7 @@ import { Observer, eventsOf } from "./observer.ts";
 import { validator } from "./commands.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
@@ -705,4 +705,109 @@ it("keeps each public block once and respects project metadata-only history", ()
     );
   }
   j.close();
+});
+
+describe("daily operation", () => {
+  const submit = (action: object, commandId = randomUUID()) =>
+    post({ hostId, commandId, action });
+  function checkout() {
+    const root = tmp.repo("new repo");
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    execFileSync(
+      "git",
+      ["remote", "add", "origin", "git@github.com:example/new.git"],
+      { cwd: root },
+    );
+    return root;
+  }
+  it("changes the live registry once, fences stale and busy removals and preserves files", async () => {
+    const root = checkout(),
+      marker = path.join(root, "keep");
+    fs.writeFileSync(marker, "mine");
+    const add = { kind: "project-add", path: root };
+    await up(true);
+    const key = randomUUID();
+    const accepted = await submit(add, key);
+    expect(accepted.status).toBe(200);
+    check("Receipt", accepted.body);
+    expect(await submit(add, key)).toEqual(accepted);
+    expect((await submit(add)).status).toBe(409);
+    expect((await submit({ ...add, path: tmp.repo("invalid") })).status).toBe(
+      400,
+    );
+    expect((await submit({ ...add, path: process.cwd() })).status).toBe(403);
+    const { projects } = await get("/work");
+    expect(projects).toHaveLength(2);
+    const fresh = projects.find((p: any) => p.name === "new repo");
+    expect(fresh.githubRepository).toBe("example/new");
+    const remove = ({ projectId, version }: any) => ({
+      kind: "project-remove",
+      projectId,
+      version,
+      confirmed: true,
+    });
+    const action = remove(fresh);
+    expect((await submit({ ...action, confirmed: false })).status).toBe(400);
+    expect((await submit({ ...action, version: "stale" })).status).toBe(409);
+    expect(
+      (await submit(remove(projects.find((p: any) => p.projectId === "demo"))))
+        .status,
+    ).toBe(409);
+    expect((await submit(action)).status).toBe(200);
+    expect(fs.readFileSync(marker, "utf8")).toBe("mine");
+    expect((await get("/work")).projects).toHaveLength(1);
+    expect((await submit(add)).status).toBe(200);
+    expect((await submit(action)).status).toBe(409);
+    await stop();
+    await up(true);
+    expect((await get("/work")).projects).toHaveLength(2);
+  });
+  it("filters search results by exact origin, returns partial failures and never imports", async () => {
+    const root = checkout();
+    const gh = path.join(tmp.root, "gh");
+    fs.writeFileSync(
+      gh,
+      `#!/bin/sh
+if [ "$1" = search ]; then
+  case "$2:$3" in
+    prs:--review-requested=@me) echo '[{"url":"https://github.com/EXAMPLE/new/pull/3","title":"Review"},{"url":"https://github.com/example/other/pull/2","title":"Other"}]'; exit 0 ;;
+    issues:--assignee=@me) echo '[{"url":"https://github.com/example/new/issues/7","title":"Assigned"},{"url":"https://github.com/example/new/pull/4","title":"Wrong kind"}]'; exit 0 ;;
+  esac
+fi
+exit 1
+`,
+    );
+    await up(true);
+    await submit({ kind: "project-add", path: root });
+    const before = await get("/work");
+    const found = await get("/discover");
+    check("Discovery", found);
+    expect(found.items.map((x: any) => x.title)).toEqual([
+      "Review",
+      "Assigned",
+    ]);
+    expect((await get("/discover?kind=reviews")).items).toHaveLength(1);
+    expect((await get("/discover?kind=assigned")).items[0].title).toBe(
+      "Assigned",
+    );
+    expect((await get("/discover?kind=bad")).code).toBe("invalid_request");
+    fs.writeFileSync(
+      gh,
+      fs.readFileSync(gh, "utf8").replace("issues:--assignee=@me", "missing"),
+    );
+    expect((await get("/discover")).warnings[0]).toContain("assigned");
+    expect((await get("/discover?kind=assigned")).code).toBe("unavailable");
+    expect((await get("/work")).issues).toEqual(before.issues);
+    expect((await get("/meta")).slackLastSeen).toBeUndefined();
+    await fetch(base + "/work", {
+      headers: { ...headers, "x-workgraph-client": "slack" },
+    });
+    expect((await get("/meta")).slackLastSeen).toBeTruthy();
+  });
+  it("keeps observers read only", async () => {
+    await up();
+    expect((await submit({ kind: "project-add", path: dir })).status).toBe(403);
+    expect((await get("/discover")).code).toBe("forbidden");
+    expect(fs.existsSync(path.join(tmp.root, "spawned"))).toBe(false);
+  });
 });

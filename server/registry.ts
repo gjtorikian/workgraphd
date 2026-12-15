@@ -294,20 +294,20 @@ export class Registry {
       name: name ?? path.basename(absPath),
       path: absPath,
     };
-    this.entries = [...this.entries, entry];
-    await this.persist();
+    await this.persist((next) => {
+      if (!next.projects.some((p) => p.path === absPath))
+        next.projects = [...next.projects, entry];
+    });
     return { ...entry };
   }
 
   async remove(id: string): Promise<boolean> {
-    const before = this.entries.length;
-    this.entries = this.entries.filter((entry) => entry.id !== id);
-    if (this.entries.length === before) return false;
-    // A repo watched again later starts from what its files say, not from a
-    // command typed for whatever sat at this path before.
-    const { [id]: _forgotten, ...kept } = this.checks;
-    this.checks = kept;
-    await this.persist();
+    if (!this.get(id)) return false;
+    await this.persist((next) => {
+      next.projects = next.projects.filter((entry) => entry.id !== id);
+      const { [id]: _forgotten, ...kept } = next.checks;
+      next.checks = kept;
+    });
     return true;
   }
 
@@ -405,16 +405,20 @@ export class Registry {
   }
 
   /** Serialized temp-file + rename so a crash mid-write cannot truncate it. */
-  private persist(): Promise<void> {
-    const snapshot: RegistryFile = {
-      version: 1,
-      projects: this.entries,
-      workgraphDefaults: this.defaults,
-      railLayout: this.layout,
-      steps: this.steps,
-      checks: this.checks,
-    };
+  private persist(membership?: (next: RegistryFile) => void): Promise<void> {
+    // Build each snapshot inside the queue so concurrent adds compose. A new
+    // checkout must only become visible to automation after a durable write.
     const run = async () => {
+      const snapshot: RegistryFile = {
+        version: 1,
+        projects: this.entries,
+        workgraphDefaults: this.defaults,
+        railLayout: this.layout,
+        steps: this.steps,
+        checks: this.checks,
+      };
+      const checks = this.checks;
+      membership?.(snapshot);
       const dir = path.dirname(this.file);
       await fs.mkdir(dir, { recursive: true });
       const tmp = path.join(
@@ -423,6 +427,8 @@ export class Registry {
       );
       await fs.writeFile(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
       await fs.rename(tmp, this.file);
+      this.entries = snapshot.projects;
+      if (this.checks === checks) this.checks = snapshot.checks;
     };
     const next = this.writeChain.then(run, run);
     this.writeChain = next.catch(() => undefined);

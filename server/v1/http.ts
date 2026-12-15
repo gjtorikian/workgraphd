@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
+import { discover } from "./discover.ts";
 import { allCommands, View } from "./view.ts";
 import type { Commands } from "./commands.ts";
 import { clean, type Change } from "./journal.ts";
@@ -105,16 +106,20 @@ export function api(app: Express, v: View, c: Commands) {
   const r = express.Router();
   app.use("/api/v1", r);
   const { hostId, instanceId } = v;
+  let slackLastSeen: string | undefined;
   r.get("/meta", (_, res) =>
     res.json({
       hostId,
       instanceId,
       apiMajor: 1,
       serverVersion: "0.1.0",
+      slackLastSeen,
       capabilities: [
         "changes",
         "history",
         "review-targets",
+        "slack-last-seen",
+        ...(v.active && !v.reviewSession ? ["discover"] : []),
         ...(v.reviewSession ? ["review-session"] : []),
         v.active ? "commands" : "observer",
       ],
@@ -129,9 +134,20 @@ export function api(app: Express, v: View, c: Commands) {
           : [],
     }),
   );
-  r.get("/work", (req, res) =>
-    res.json(v.snapshot(req.query.include === "all")),
-  );
+  r.get("/work", (req, res) => {
+    const snapshot = v.snapshot(req.query.include === "all");
+    if (req.get("X-Workgraph-Client") === "slack")
+      slackLastSeen = new Date().toISOString();
+    res.json(snapshot);
+  });
+  r.get("/discover", async (req, res) => {
+    if (!v.active || v.reviewSession)
+      throw new HttpError(403, "Discovery requires the active work host.");
+    const kind = req.query.kind ?? "all";
+    if (kind !== "all" && kind !== "reviews" && kind !== "assigned")
+      throw new HttpError(400, "Invalid discovery filter.");
+    res.json(await discover(v, kind));
+  });
   r.get("/projects/:p/issues/:i", (req, res) =>
     res.json(v.detail(req.params.p, req.params.i)),
   );

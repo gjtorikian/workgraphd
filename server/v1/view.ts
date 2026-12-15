@@ -44,6 +44,8 @@ export const allCommands = [
   "delete",
   "start-coordinator",
   "stop-coordinator",
+  "project-add",
+  "project-remove",
 ];
 export function repository(path: string) {
   try {
@@ -151,6 +153,7 @@ function actions(i: Issue, plan?: ReturnType<typeof planAt>) {
 }
 export class View {
   repos = new Map<string, string>();
+  registrations = new Map<string, string>();
   artifacts = new Map<
     string,
     () => Promise<{ artifact: object; text: string; truncated: boolean }>
@@ -190,7 +193,14 @@ export class View {
       group: this.registry
         .getLayout()
         .sections.find((g) => g.projectIds.includes(p))?.name,
-      version: hash(p, run.state, run.startedAt, run.autoPaused),
+      version: hash(
+        p,
+        this.instanceId,
+        this.registrations.get(p),
+        run.state,
+        run.startedAt,
+        run.autoPaused,
+      ),
       coordinator: run.state,
       autoPaused: !!run.autoPaused,
       stale: !s || !!s.error,
