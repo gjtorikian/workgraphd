@@ -163,7 +163,7 @@ node --import tsx scripts/rehearse.mjs "$(command -v workg)" --rex
 
 The first command uses disposable Git and SQLite data, simulated GitHub and Pi processes, and the installed client to test review, tools, answering, restart and receipt replay. The second adds Mac and iPhone checks. Run `workg rex install` after updating the CLI. The legacy argument for an absolute path to workgraph.lua still works when the file matches the installed bundle.
 
-To include [gjt-bot-ian](https://github.com/gjtorikian/gjt-bot-ian), supply its local source checkout. The rehearsal uses the real bot adapters and a simulated Slack client. It verifies that an existing decision stays silent, a new review generates one notification and retrying the same reaction after restart returns the original receipt.
+To include [gjt-bot-ian](https://github.com/gjtorikian/gjt-bot-ian), supply its local source checkout. The rehearsal uses the real bot adapters and a simulated Slack client. It verifies that an existing decision stays silent, a new review generates one notification and retrying the same reaction after restart returns the original receipt. Without `--rex` it also names a second checkout, submits a private review through a reaction, checks the one-line DM and removes the name without subscribing.
 
 ```sh
 WORKGRAPHD_REHEARSAL_BOT="$HOME/Developer/gjt-bot-ian" \

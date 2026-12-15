@@ -291,8 +291,8 @@ describe("boot and control", () => {
     const status = {
       hostId,
       mode: "live",
-      review: "eyes",
-      work: "hammer_and_wrench",
+      review: "team_review",
+      work: "start-work",
       last: {
         at: new Date().toISOString(),
         action: "work",

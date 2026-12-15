@@ -29,6 +29,7 @@ const tmp = scratch(),
   root = tmp.root;
 const daemon = fileURLToPath(new URL("../bin/workgraphd", import.meta.url));
 const profile = path.join(root, "profile.json");
+const platformUrl = "https://github.com/example/platform/pull/17";
 const env = {
   HOME: root,
   PATH: [root, path.dirname(process.execPath), "/usr/bin", "/bin"].join(":"),
@@ -138,7 +139,8 @@ async function exerciseBot(checkout, issueId, url) {
   const load = (file) =>
     import(pathToFileURL(path.resolve(checkout, file)).href);
   const { createBoardWatch } = await load("board-watch.ts");
-  const { createBoardReactions } = await load("board-reactions.ts");
+  const { boardReactionsConfig, createBoardReactions } =
+    await load("board-reactions.ts");
   const messages = [],
     imports = [];
   const endpoint = JSON.parse(fs.readFileSync(profile, "utf8")).endpoint;
@@ -154,8 +156,11 @@ async function exerciseBot(checkout, issueId, url) {
     url: endpoint,
     stateFile: path.join(root, "seen.json"),
     user: "UDEMO",
-    review: "eyes",
-    work: "hammer_and_wrench",
+    ...boardReactionsConfig({
+      WORKG_PROFILE: profile,
+      BOT_BOARD_REVIEW_EMOJI: "demo_review",
+      BOT_BOARD_WORK_EMOJI: "demo_work",
+    }),
   };
   const client = {
     conversations: {
@@ -176,7 +181,10 @@ async function exerciseBot(checkout, issueId, url) {
             ? { ts: timestamp, text: url }
             : {
                 ts: timestamp,
-                text: "Write a checklist",
+                text:
+                  timestamp === "4"
+                    ? "From Slack: " + platformUrl
+                    : "Write a checklist",
                 user: timestamp === "2" ? config.user : "UOTHER",
               },
       }),
@@ -208,12 +216,12 @@ async function exerciseBot(checkout, issueId, url) {
   };
   assert.equal(await watch.poll(), 0);
   checkSeen();
-  const receive = () =>
+  const receive = (ts = "1") =>
     createBoardReactions(options).handle({
       user: config.user,
       reaction: config.review,
-      event_ts: "3",
-      item: { type: "message", channel: "CDEMO", ts: "1" },
+      event_ts: ts + ".2",
+      item: { type: "message", channel: "CDEMO", ts },
     });
   assert.equal(await receive(), "imported");
   assert.equal(imports.length, 1);
@@ -225,7 +233,11 @@ async function exerciseBot(checkout, issueId, url) {
       assert.equal(await watch.poll(), 1);
       checkSeen();
       assert.equal(messages.length, 1);
-      assert(messages[0].text.includes("workg show " + ref));
+      assert.equal(
+        messages[0].text,
+        `The board needs you: Review example/demo#91 (${first.results[0].issueId})`,
+      );
+      assert.equal(messages[0].blocks[0].text.text, messages[0].text);
     },
     async restart() {
       assert.equal(await receive(), "imported");
@@ -269,6 +281,76 @@ async function exerciseBot(checkout, issueId, url) {
       assert.equal(messages.length, 1);
       console.log(
         "Passed bot handover, duplicate delivery across restart and silent scratch intake for both authors.",
+      );
+    },
+    async workspace() {
+      // A second repository is known only by nickname. Exercise the same
+      // preview that the Rex picker uses, then queue through the Slack adapter.
+      const remote = tmp.repo("platform");
+      run("git", ["init", "-q", remote]);
+      run("git", [
+        "-C",
+        remote,
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=dev@example.com",
+        "commit",
+        "-qm",
+        "Sample base",
+        "--allow-empty",
+      ]);
+      run("git", [
+        "-C",
+        remote,
+        "remote",
+        "add",
+        "origin",
+        "git@github.com:example/platform.git",
+      ]);
+      const preview = () => work(["run", "--preview", platformUrl]).choices[0];
+      assert.equal(preview().label, "Private patch review");
+      const name = "sample monorepo";
+      assert.equal(
+        work(["workspaces", "add", remote, "--name", name]).state,
+        "applied",
+      );
+      const [row] = work(["workspaces"]);
+      assert.equal(row.path, remote);
+      assert.equal(row.name, name);
+      assert.equal(row.review, true);
+      assert.equal(row.githubRepository, "example/platform");
+      assert.ok(preview().action.workspaceVersion);
+      const watcher = createBoardWatch({
+        ...options,
+        config: { ...config, stateFile: path.join(root, "named-seen.json") },
+      });
+      assert.equal(await watcher.poll(), 0);
+      const before = imports.length;
+      assert.equal(await receive("4"), "imported");
+      assert.equal(await receive("4"), "imported");
+      assert.equal(imports.length, before + 1);
+      const receipt = work(["command", imports.at(-1)]);
+      const show = () => work(["show", "tasks/" + receipt.results[0].issueId]);
+      for (let i = 0; i < 50 && !show().result; i++) await delay(100);
+      const detail = show();
+      assert.equal(detail.result, "Sample finding");
+      assert.equal(detail.issue.task.mode, "inspect");
+      assert.equal(detail.issue.task.reviewContext.kind, "local");
+      assert.deepEqual(detail.issue.task.paths, [remote]);
+      assert.equal(await watcher.poll(), 1);
+      assert.equal(
+        messages.at(-1).text,
+        `The board needs you: Review example/platform#17 (${receipt.results[0].issueId})`,
+      );
+      assert.equal(await watcher.poll(), 0);
+      assert.equal(work(["inbox"]).projects.length, 1);
+      assert.equal(work(["workspaces", "remove", name]).state, "applied");
+      assert.deepEqual(work(["workspaces"]), []);
+      assert.equal(preview().label, "Private patch review");
+      assert.deepEqual(fs.readdirSync(remote), [".git"]);
+      console.log(
+        "Passed on-demand read-only Slack review, one compact DM and alias removal without subscription.",
       );
     },
   };
@@ -342,10 +424,22 @@ async function rehearse() {
     state: "OPEN",
     title: "Sample pull request",
   };
+  const platform = {
+    ...pr,
+    url: platformUrl,
+    number: 17,
+    headRepository: { name: "platform" },
+    body: "Sample pull request description",
+    baseRefName: "main",
+  };
   write(
     "gh",
     [
       "#!/bin/sh",
+      'if [ "$2" = view ] && [ "$3" = "' + platformUrl + '" ]; then',
+      "  echo '" + JSON.stringify(platform) + "'",
+      "  exit 0",
+      "fi",
       'case "$1 $2" in',
       "  'pr list'|'pr view') echo '" + JSON.stringify(pr) + "' ;;",
       "  'pr diff') echo '+ sample change' ;;",
@@ -359,6 +453,15 @@ async function rehearse() {
     [
       "#!/bin/sh",
       'case " $* " in *" --no-session "*) ;; *) exit 1;; esac',
+      'if [ "$WORKGRAPHD_REVIEW_REPO" = "$HOME/platform" ]; then',
+      '  test "$PWD" != "$HOME/platform" || exit 1',
+      '  test -n "$WORKGRAPHD_REVIEW_COMMIT" || exit 1',
+      '  case " $* " in *" --tools repo_read,repo_list,repo_search "*) ;; *) exit 1;; esac',
+      "  prompt=$(cat)",
+      '  case "$prompt" in *"From Slack:"*) exit 1;; esac',
+      '  case "$prompt" in *"Sample pull request description"*) ;; *) exit 1;; esac',
+      '  case "$prompt" in *"+ sample change"*) ;; *) exit 1;; esac',
+      "fi",
       "cat <<'END'",
       ...[
         {
@@ -521,6 +624,7 @@ async function rehearse() {
   await start();
   assert.deepEqual(work(["command", receipt.commandId]), receipt);
   await bot?.restart();
+  if (!device) await bot?.workspace();
   if (!device) assert.deepEqual(work(["submit"], req), receipt);
   const updated = work(["inbox", "--all"]);
   const resolved = updated.issues.find((x) => x.target.issueId === id);
