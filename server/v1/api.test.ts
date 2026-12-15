@@ -1663,6 +1663,211 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     const failed = await waitFor(id, "failed");
     expect(failed.issue.actions).toContain("resume");
   });
+  const reviewUrl = "https://github.com/example/platform/pull/17";
+  function namedReviewFixture(onDiff = ":") {
+    const checkout = tmp.repo("platform");
+    const git = committed(checkout);
+    git("remote", "add", "origin", "git@github.com:Example/Platform.git");
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/bin/sh
+case "$1 $2" in
+ "pr view") case "$*" in
+  *title,body,baseRefName*) echo '{"url":"${reviewUrl}","state":"OPEN","headRefOid":"${"b".repeat(40)}","title":"Demo PR","body":"sample PR description","baseRefName":"main"}' ;;
+  *) echo '{"url":"${reviewUrl}","state":"OPEN","headRefOid":"${"b".repeat(40)}"}' ;;
+ esac ;;
+ "pr list") echo '[{"url":"${reviewUrl}","state":"OPEN","headRefOid":"${"b".repeat(40)}","headRefName":"feature","headRepository":{"name":"Platform"},"headRepositoryOwner":{"login":"Example"}}]' ;;
+ "pr diff") ${onDiff}
+ echo 'untrusted-pr-patch' ;;
+ *) exit 1 ;;
+esac
+`,
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+set -e
+input=$(cat)
+echo "$input" | grep -q 'untrusted-pr-patch'
+case " $* " in
+ *" --no-tools "*) if echo "$input" | grep -q 'sample PR description'; then exit 1; fi
+   text="Patch only" ;;
+ *" --tools repo_read,repo_list,repo_search "*)
+   test "$(pwd)" != '${checkout}'
+   test "$WORKGRAPHD_REVIEW_REPO" = '${checkout}'
+   test "$WORKGRAPHD_REVIEW_COMMIT" = '${git("rev-parse", "HEAD")}'
+   echo "$*" | grep -q 'review-source-extension.ts'
+   echo "$input" | grep -q 'reviewContext'
+   echo "$input" | grep -q 'sample PR description'
+   text="Read source"
+   ;;
+ *) exit 1 ;;
+esac
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$text"'"}]}}'
+`,
+    );
+    return {
+      checkout,
+      git,
+      add: { kind: "workspace-add", name: "platform monorepo", path: checkout },
+    };
+  }
+
+  it("uses a named checkout for a read-only review without subscribing, polling or starting a coordinator", async () => {
+    const { checkout, git, add } = namedReviewFixture();
+    const config = path.join(tmp.root, "workspaces.json");
+    fs.writeFileSync(
+      config,
+      JSON.stringify({ roots: [tmp.root], custom: true }),
+    );
+    await up(true);
+    const before = await get("/work");
+    expect((await get("/workspaces")).workspaces).toEqual([]);
+    const patch = (await preview({ description: reviewUrl })).choices[0];
+    expect(patch.label).toBe("Private patch review");
+    const key = randomUUID();
+    const saved = await submit(add, key);
+    expect(saved.status).toBe(200);
+    expect(await submit(add, key)).toEqual(saved);
+    expect(JSON.parse(fs.readFileSync(config, "utf8"))).toEqual({
+      roots: [tmp.root],
+      custom: true,
+      aliases: { [add.name]: checkout },
+    });
+    expect((await submit({ ...add, name: "Platform-monorepo" })).status).toBe(
+      409,
+    );
+    const list = await get("/workspaces");
+    check("Workspaces", list);
+    expect(list.workspaces).toMatchObject([
+      {
+        name: add.name,
+        path: checkout,
+        review: true,
+        githubRepository: "Example/Platform",
+      },
+    ]);
+    expect((await submit(patch.action)).status).toBe(409);
+    const choice = (await preview({ description: "review " + reviewUrl }))
+      .choices[0];
+    expect(choice.label).toContain("read-only named checkout");
+    const action = choice.action;
+    expect(action).toMatchObject({
+      kind: "review",
+      projectId: "tasks",
+      url: reviewUrl,
+      workspaceVersion: expect.any(String),
+    });
+    const [resolved] = await get(
+      "/review-targets?url=" + encodeURIComponent(reviewUrl),
+    );
+    expect({ ...resolved, kind: "review" }).toEqual(action);
+    const branch = "/review-targets?headRepository=example%2Fplatform&branch=";
+    expect(await get(branch + "feature")).toEqual([resolved]);
+    expect(await get(branch + "other")).toEqual([]);
+    expect(
+      (await submit({ ...action, workspaceVersion: "forged" })).status,
+    ).toBe(409);
+    expect((await submit({ ...action, path: dir })).status).toBe(400);
+    const result = await submit(action);
+    expect(result.status).toBe(200);
+    const detail = await waitFor(result.body.results[0].issueId, "delivered");
+    expect(detail.result).toBe("Read source");
+    expect(JSON.stringify(detail)).not.toContain("sample PR description");
+    expect(detail.issue.task).toMatchObject({
+      mode: "inspect",
+      paths: [checkout],
+      reviewContext: { kind: "local", commit: git("rev-parse", "HEAD") },
+    });
+    expect(detail.issue.actions).toEqual(["follow-up", "close"]);
+    expect((await get("/work")).projects.map((p: any) => p.projectId)).toEqual(
+      before.projects.map((p: any) => p.projectId),
+    );
+    expect(fs.existsSync(path.join(checkout, ".workgraph"))).toBe(false);
+    expect(git("status", "--porcelain")).toBe("");
+    const remove = {
+      kind: "workspace-remove",
+      name: add.name,
+      version: list.workspaces[0].version,
+    };
+    expect((await submit({ ...remove, version: "old" })).status).toBe(409);
+    expect((await submit(remove)).status).toBe(200);
+    expect((await submit(action)).status).toBe(409);
+    expect(
+      (
+        await submit({
+          kind: "follow-up",
+          target: detail.issue.target,
+          instructions: "Check docs",
+        })
+      ).status,
+    ).toBe(409);
+    expect(git("status", "--porcelain")).toBe("");
+    expect((await get("/workspaces")).workspaces).toEqual([]);
+    expect(await get(branch + "feature")).toEqual([]);
+  }, 15000);
+
+  it("keeps untrusted, lookalike, and ambiguous checkouts out of patch reviews", async () => {
+    const { checkout, git, add } = namedReviewFixture();
+    const second = tmp.repo("other/platform"),
+      other = committed(second);
+    other("remote", "add", "origin", "https://github.com/example/platform.git");
+    await up(true);
+    const nested = path.join(checkout, "src");
+    fs.mkdirSync(nested);
+    expect((await submit({ ...add, path: nested })).status).toBe(400);
+    expect((await submit(add)).status).toBe(200);
+    const plan = async () =>
+      (await preview({ description: reviewUrl })).choices[0].action;
+    const first = await plan();
+    expect(first.workspaceVersion).toBeTruthy();
+    git(
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/not-example/platform.git",
+    );
+    expect((await plan()).workspaceVersion).toBeUndefined();
+    expect((await submit(first)).status).toBe(409);
+    git("remote", "set-url", "origin", "git@github.com:Example/Platform.git");
+    expect(
+      (await submit({ ...add, name: "alternative", path: second })).status,
+    ).toBe(200);
+    expect(
+      (await get("/workspaces")).workspaces.every((w: any) => !w.review),
+    ).toBe(true);
+    const fallback = await plan();
+    expect(fallback.workspaceVersion).toBeUndefined();
+    const accepted = await submit(fallback);
+    const detail = await waitFor(accepted.body.results[0].issueId, "delivered");
+    expect(detail.result).toBe("Patch only");
+    other("remote", "remove", "origin");
+    const follow = await submit({
+      kind: "follow-up",
+      target: detail.issue.target,
+      instructions: "Continue",
+    });
+    expect(follow.status).toBe(200);
+    const again = await waitFor(detail.issue.target.issueId, "delivered");
+    expect(again.result).toBe("Patch only");
+    expect(again.issue.task.paths).toEqual([]);
+  }, 15000);
+
+  it("checks the named workspace again after the patch download", async () => {
+    const { add } = namedReviewFixture(
+      `echo '{}' > '${path.join(tmp.root, "workspaces.json")}'`,
+    );
+    await up(true);
+    expect((await submit(add)).status).toBe(200);
+    const action = (await preview({ description: reviewUrl })).choices[0]
+      .action;
+    expect(action.workspaceVersion).toBeTruthy();
+    const response = await submit(action);
+    const detail = await waitFor(response.body.results[0].issueId, "failed");
+    expect(detail.issue.attention.summary).toMatch(/workspace changed/i);
+    expect(detail.result).toBeUndefined();
+  });
+
   it("pins unsubscribed PRs, checks the head again and gives the patch reviewer no tools", async () => {
     const url = "https://github.com/example/new/pull/17",
       head = "b".repeat(40);

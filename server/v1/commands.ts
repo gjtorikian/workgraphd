@@ -32,6 +32,7 @@ import type { PrReviewStep } from "../../shared/steps.ts";
 import { bind, TASKS, type RunAction } from "./taskPlan.ts";
 import { projectIdFor } from "../registry.ts";
 import { checkoutPath, register, unregister } from "./projects.ts";
+import { changeWorkspace } from "./workspaces.ts";
 import { View, planAt } from "./view.ts";
 import { clean, hash, type Receipt, type Target } from "./journal.ts";
 export const schemas = parse(
@@ -50,6 +51,8 @@ export const validator = (name: string) =>
 const valid = validator("Command");
 interface Action {
   kind: string;
+  name?: string;
+  workspaceVersion?: string;
   target?: Target;
   projectId?: string;
   path?: string;
@@ -152,7 +155,22 @@ export class Commands {
           conflict(
             "Select a verified change and use workg deliver REF to preview a PR.",
           );
-        if (a.kind === "run") {
+        if (a.kind === "workspace-add" || a.kind === "workspace-remove") {
+          if (!this.view.tasks)
+            throw new HttpError(403, "Named workspaces unavailable.");
+          const adding = a.kind === "workspace-add";
+          changeWorkspace(
+            a.name!,
+            adding ? { path: a.path! } : { version: a.version! },
+          );
+          receipt.summary = clean(
+            adding
+              ? "Named workspace " + a.name + ". Subscriptions unchanged."
+              : "Removed workspace name " +
+                  a.name +
+                  ". Files and subscriptions unchanged.",
+          );
+        } else if (a.kind === "run") {
           const run = a as RunAction;
           if (!this.view.tasks)
             throw new HttpError(403, "Host tasks unavailable.");
@@ -190,7 +208,12 @@ export class Commands {
               match.headSha !== a.headSha
             )
               conflict("PR or workspace changed. Preview again.");
-            this.view.tasks.review(match.url, match.headSha, receipt);
+            this.view.tasks.review(
+              match.url,
+              match.headSha,
+              receipt,
+              a.workspaceVersion,
+            );
           } else if (a.kind === "deliver") {
             await this.view.tasks.deliver(
               a as unknown as Deliver,

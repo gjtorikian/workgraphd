@@ -2,11 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { HttpError } from "../httpError.ts";
-import { registryPath, type Registry } from "../registry.ts";
+import type { Registry } from "../registry.ts";
 import { resolveRepoRoot } from "../store.ts";
 import { piEnv } from "../piEnv.ts";
 import { hash } from "./journal.ts";
-import { checkoutPath, repository } from "./projects.ts";
+import { repository } from "./projects.ts";
+import {
+  workspaceConfig,
+  directory,
+  words,
+  namedReviewWorkspace,
+} from "./workspaces.ts";
+import { parsePullRequestUrl } from "../../shared/pullRequest.ts";
 
 export const TASKS = "tasks";
 export type PlanRequest = {
@@ -38,49 +45,10 @@ export const taskFlags = [
   "--no-context-files",
   "--no-approve",
 ];
-function directory(input: string) {
-  const root = checkoutPath(input);
-  if (!fs.statSync(root).isDirectory() || /[\x00-\x1f\x7f]/.test(root))
-    throw new HttpError(400, "Choose an existing directory.");
-  const sandbox = process.env.WORKGRAPHD_SANDBOX;
-  if (
-    sandbox &&
-    root !== fs.realpathSync(sandbox) &&
-    !root.startsWith(fs.realpathSync(sandbox) + path.sep)
-  )
-    throw new HttpError(403, "Outside the work host sandbox.");
-  return root;
-}
-function config() {
-  const file = path.join(path.dirname(registryPath()), "workspaces.json");
-  const defaults = {
-    roots: process.env.WORKGRAPHD_SANDBOX
-      ? [process.env.WORKGRAPHD_SANDBOX]
-      : ["~/Developer", "~/src", "~/code"],
-    aliases: {} as Record<string, string>,
-  };
-  if (!fs.existsSync(file)) return defaults;
-  try {
-    const data = { ...defaults, ...JSON.parse(fs.readFileSync(file, "utf8")) };
-    if (
-      !Array.isArray(data.roots) ||
-      data.roots.some((x: unknown) => typeof x !== "string") ||
-      !data.aliases ||
-      typeof data.aliases !== "object" ||
-      Object.values(data.aliases).some((x) => typeof x !== "string")
-    )
-      throw Error();
-    return data as typeof defaults;
-  } catch {
-    throw new HttpError(503, "Check workspaces.json on the work host.");
-  }
-}
-const words = (s: string) =>
-  s
-    .toLowerCase()
-    .replace(/[^\p{L}\d]+/gu, " ")
-    .trim();
-function catalog(registry: Registry, options: ReturnType<typeof config>) {
+function catalog(
+  registry: Registry,
+  options: ReturnType<typeof workspaceConfig>,
+) {
   const entries = new Map<string, Set<string>>();
   function add(input: string, alias?: string) {
     try {
@@ -260,11 +228,25 @@ export function bind(registry: Registry, req: PlanRequest): RunAction {
   };
 }
 
+// Project subscriptions take precedence in View.targets. For other reviews,
+// resolve only explicit aliases by exact owner/repo. Never infer from a name,
+// search roots, the contributor's fork or the text of the patch.
+export function reviewPlan(registry: Registry, url: string) {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) throw new HttpError(400, "Expected a GitHub PR URL.");
+  const match = namedReviewWorkspace(ref.repository);
+  return bind(registry, {
+    description: "Review " + url,
+    paths: match ? [match.path] : [],
+    readOnly: true,
+  });
+}
+
 export async function planTasks(registry: Registry, req: PlanRequest) {
   let choices: string[][] = [req.paths ?? []];
   let readOnly = req.readOnly;
   if (!req.paths?.length && !req.scratch) {
-    const options = config();
+    const options = workspaceConfig();
     // Match longer names first so "widget" cannot also match "widget-api".
     let phrase = " " + words(req.description) + " ";
     const direct: string[] = [];

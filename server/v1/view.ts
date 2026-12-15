@@ -4,7 +4,8 @@ import {
   waitingForDelivery,
   type DeliverySource,
 } from "./delivery.ts";
-import { TASKS } from "./taskPlan.ts";
+import { TASKS, reviewPlan } from "./taskPlan.ts";
+import { namedReviewWorkspace } from "./workspaces.ts";
 import { linkedPull, pullSummary } from "./pulls.ts";
 import type { Tasks } from "./tasks.ts";
 import type { Briefs } from "./brief.ts";
@@ -60,6 +61,8 @@ export const allCommands = [
   "stop-coordinator",
   "project-add",
   "project-remove",
+  "workspace-add",
+  "workspace-remove",
 ];
 export function planningFor(i: Issue) {
   if (!i.metadata.workgraph_delivery) return;
@@ -684,21 +687,35 @@ export class View {
         "Provide an exact PR URL or headRepository and branch",
       );
     const results = [];
+    const base = ref ? ref.repository : q.headRepository!;
     if (
-      ref &&
       this.tasks &&
       !q.projectId &&
       ![...this.repos.values()].some(
-        (repo) => repo.toLowerCase() === ref.repository.toLowerCase(),
-      )
+        (repo) => repo.toLowerCase() === base.toLowerCase(),
+      ) &&
+      (ref || namedReviewWorkspace(base))
     ) {
       const pulls = await openPulls(
         process.env.WORKGRAPHD_STATE_DIR!,
-        ref.repository,
-        ref.url,
+        base,
+        q.url,
+        q.branch,
       );
-      for (const pr of pulls)
-        results.push({ projectId: TASKS, url: pr.url, headSha: pr.headSha });
+      for (const pr of pulls) {
+        if (!ref && pr.headRepository.toLowerCase() !== base.toLowerCase())
+          continue;
+        const plan = reviewPlan(this.registry, pr.url);
+        if (!ref && !plan.paths.length) continue;
+        results.push({
+          projectId: TASKS,
+          url: pr.url,
+          headSha: pr.headSha,
+          ...(plan.paths.length
+            ? { workspaceVersion: plan.workspaceVersion }
+            : {}),
+        });
+      }
     }
     for (const [p, repo] of this.repos) {
       if (

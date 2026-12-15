@@ -4,6 +4,7 @@ import express, { type Express, type ErrorRequestHandler } from "express";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer } from "ws";
 import { planTasks, TASKS, type PlanRequest } from "./taskPlan.ts";
+import { namedWorkspaces } from "./workspaces.ts";
 import { discover } from "./discover.ts";
 import { quality } from "./quality.ts";
 import { allCommands, View } from "./view.ts";
@@ -129,7 +130,9 @@ export function api(app: Express, v: View, c: Commands) {
       slackReactions,
       capabilities: [
         "changes",
-        ...(v.tasks ? ["host-tasks", "manual-delivery"] : []),
+        ...(v.tasks
+          ? ["host-tasks", "manual-delivery", "named-workspaces"]
+          : []),
         "history",
         "review-targets",
         "slack-last-seen",
@@ -147,7 +150,10 @@ export function api(app: Express, v: View, c: Commands) {
             ...(v.reviewSession.allowMerge ? ["merge"] : []),
           ]
         : v.active
-          ? allCommands.filter((name) => name !== "run" || !!v.tasks)
+          ? allCommands.filter(
+              (name) =>
+                !!v.tasks || (name !== "run" && !name.startsWith("workspace-")),
+            )
           : [],
     }),
   );
@@ -206,6 +212,11 @@ export function api(app: Express, v: View, c: Commands) {
       throw new HttpError(400, "Invalid discovery filter.");
     res.json(await discover(v, kind));
   });
+  r.get("/workspaces", (_, res) => {
+    if (!v.tasks || v.reviewSession)
+      throw new HttpError(403, "Named workspaces unavailable.");
+    res.json({ hostId, workspaces: namedWorkspaces() });
+  });
   const validPlan = validator("PlanRequest");
   r.post("/task-plans", async (req, res) => {
     if (!v.tasks) throw new HttpError(403, "Host tasks unavailable.");
@@ -232,9 +243,11 @@ export function api(app: Express, v: View, c: Commands) {
         choices: [
           {
             label:
-              row.projectId === TASKS
-                ? "Private patch review"
-                : "Private project review",
+              row.projectId !== TASKS
+                ? "Private project review"
+                : "workspaceVersion" in row
+                  ? "Private review · read-only named checkout"
+                  : "Private patch review",
             location: row.url + " · " + row.headSha.slice(0, 8),
             action: { ...row, kind: "review" },
           },

@@ -279,6 +279,17 @@ paths:
         '101': { description: Switching protocols to WebSocket }
         '426': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
+  /workspaces:
+    get:
+      operationId: listNamedWorkspaces
+      summary: List explicitly named checkouts without subscribing or scanning search roots
+      responses:
+        '200':
+          description: Aliases and their eligibility for on-demand read-only PR context
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workspaces' }
+        default: { $ref: '#/components/responses/Error' }
   /review-targets:
     get:
       operationId: resolveReviewTargets
@@ -299,7 +310,7 @@ paths:
           schema: { $ref: '#/components/schemas/Id' }
       responses:
         '200':
-          description: Open PRs in registered base projects matching the exact query
+          description: Exact open PR targets. A tasks target with workspaceVersion allows read-only context from a named checkout.
           content:
             application/json:
               schema:
@@ -311,6 +322,7 @@ paths:
                     projectId: { $ref: '#/components/schemas/Id' }
                     url: { $ref: '#/components/schemas/PullUrl' }
                     headSha: { $ref: '#/components/schemas/Sha' }
+                    workspaceVersion: { $ref: '#/components/schemas/Id' }
                     target: { $ref: '#/components/schemas/Target' }
         default: { $ref: '#/components/responses/Error' }
   /commands:
@@ -632,6 +644,13 @@ components:
             state: { enum: [queued, working, decision, verified, delivered, failed, halted, interrupted] }
             paths: { $ref: '#/components/schemas/Paths' }
             after: { $ref: '#/components/schemas/Prerequisites' }
+            reviewContext:
+              type: object
+              description: Local commit available to the named checkout review tools, independent of the pinned PR diff.
+              required: [kind, commit]
+              properties:
+                kind: { enum: [head, base, local] }
+                commit: { $ref: '#/components/schemas/Sha' }
         unconfirmedHalt: { type: boolean }
         leaseExpiresAt: { $ref: '#/components/schemas/Time' }
     Attention:
@@ -771,6 +790,8 @@ components:
             - { $ref: '#/components/schemas/Coordinator' }
             - { $ref: '#/components/schemas/ProjectAdd' }
             - { $ref: '#/components/schemas/ProjectRemove' }
+            - { $ref: '#/components/schemas/WorkspaceAdd' }
+            - { $ref: '#/components/schemas/WorkspaceRemove' }
             - { $ref: '#/components/schemas/Run' }
     Paths:
       type: array
@@ -825,6 +846,39 @@ components:
         baseBranch: { type: string }
         githubRepository: { type: string }
         after: { $ref: '#/components/schemas/Prerequisites' }
+    Workspaces:
+      type: object
+      required: [hostId, workspaces]
+      properties:
+        hostId: { $ref: '#/components/schemas/Id' }
+        workspaces:
+          type: array
+          items:
+            type: object
+            required: [name, path, available, review, version]
+            properties:
+              name: { type: string }
+              path: { type: string }
+              available: { type: boolean }
+              githubRepository: { type: string }
+              review: { type: boolean, description: Unique named checkout for this origin. Registered projects take precedence. }
+              version: { $ref: '#/components/schemas/Id' }
+    WorkspaceAdd:
+      type: object
+      additionalProperties: false
+      required: [kind, name, path]
+      properties:
+        kind: { const: workspace-add }
+        name: { type: string, minLength: 1, maxLength: 150 }
+        path: { type: string, minLength: 1, maxLength: 4096 }
+    WorkspaceRemove:
+      type: object
+      additionalProperties: false
+      required: [kind, name, version]
+      properties:
+        kind: { const: workspace-remove }
+        name: { type: string, minLength: 1 }
+        version: { $ref: '#/components/schemas/Id' }
     ProjectAdd:
       type: object
       additionalProperties: false
@@ -874,7 +928,14 @@ components:
         projectId: { $ref: '#/components/schemas/Id' }
         url: { $ref: '#/components/schemas/PullUrl' }
         headSha: { $ref: '#/components/schemas/Sha' }
+        workspaceVersion: { $ref: '#/components/schemas/Id' }
         target: { $ref: '#/components/schemas/Target' }
+      dependentSchemas:
+        workspaceVersion:
+          properties:
+            projectId: { const: tasks }
+            kind: { const: review }
+          not: { required: [target] }
       if:
         properties:
           kind: { const: review-again }

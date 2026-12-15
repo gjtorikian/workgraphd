@@ -31,7 +31,7 @@ The Inbox projects a closed, accepted issue with matching proof as **verified**.
 
 ### Workspace search
 
-The default search roots are `~/Developer`, `~/src` and `~/code`. For local names, create `workspaces.json` beside the service profile. The resolver reads this file at preview time.
+Run `workg workspaces add ~/Developer/platform --name "acme monorepo"` to name a trusted Git checkout without subscribing. Use `workg workspaces` to list names or `workg workspaces remove "acme monorepo"` to forget a name. The CLI uses the host's authenticated `/workspaces` read and versioned command API. The resolver reads `workspaces.json` beside the service profile at preview time. The default search roots are `~/Developer`, `~/src` and `~/code`.
 
 ```json
 {
@@ -41,6 +41,14 @@ The default search roots are `~/Developer`, `~/src` and `~/code`. For local name
 ```
 
 Roots replace the defaults. A bounded search checks up to three directory levels, skipping symlinks, hidden folders and checkout contents. Exact aliases and explicit paths skip the model. For other requests a tool-free Pi invocation extracts repository names from the request. The host resolves local paths, returns choices for ambiguity and rechecks workspace identity before launching work.
+
+### On-demand PR reviews
+
+A subscription takes precedence. Otherwise the host matches the base repository against the GitHub `origin` of explicitly named checkout roots with a commit. Exactly one matching checkout gives a requested review the PR title, description, pinned patch and three tools for committed files. The host uses the first available local commit in this order — PR head, PR base, checkout HEAD. The review records that commit and reuses it on follow-up. The patch determines what changed.
+
+Pi runs in the private task directory. Its only tools are `repo_read`, `repo_list` and `repo_search`, supplied by the packaged review source extension. They query Git objects at that commit with lazy fetching disabled. They never read local edits, follow symlinks or run code from a PR. Treat committed files as data shared with the selected model. Subscribed project reviews follow their existing policy.
+
+The host binds the checkout identity to the preview and checks it again before starting Pi. Unknown and ambiguous matches get the patch alone with tools disabled. An existing patch-only conversation keeps those permissions. Naming a checkout starts no coordinator, discovery or repository polling. Linked PR status still refreshes independently.
 
 The host serializes standalone runs. Scratch directories are under `$WORKGRAPHD_STATE_DIR/tasks` and persisted requests, results, and trace events are in `state.db`. Protect these as private data. Writable Pi runs have shell access with the operator's permissions. Only use trusted paths. Multi-workspace comparisons use inspection tools. Single-agent attempts time out after 30 minutes. Private Git workflows get two hours. After an interruption, inspect the workspace before resuming. See the [daily guide](https://github.com/gjtorikian/workg/blob/main/docs/daily-use.md) for examples.
 

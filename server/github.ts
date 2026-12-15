@@ -1002,9 +1002,11 @@ export async function openPulls(
   repo: string,
   url?: string,
   branch?: string,
+  withDescription = false,
 ) {
   const fields =
-    "url,state,headRefOid,headRefName,headRepository,headRepositoryOwner";
+    "url,state,headRefOid,headRefName,headRepository,headRepositoryOwner" +
+    (url && withDescription ? ",title,body,baseRefName,baseRefOid" : "");
   const raw = await ghRunner(
     cwd,
     url
@@ -1043,23 +1045,50 @@ export async function openPulls(
         url: ref.url,
         headSha: text(row.headRefOid),
         headRepository: owner + "/" + name,
+        ...(url && withDescription
+          ? {
+              description: {
+                title: text(row.title).slice(0, 512),
+                body: text(row.body).slice(0, 12000),
+                base: text(row.baseRefName).slice(0, 512),
+                baseSha: text(row.baseRefOid),
+              },
+            }
+          : {}),
       },
     ];
   });
 }
-export async function headFor(cwd: string, url: string) {
+async function openPull(cwd: string, url: string, withDescription = false) {
   const p = parsePullRequestUrl(url);
   if (!p) throw new HttpError(422, "Invalid PR");
-  const found = await openPulls(cwd, p.repository, p.url);
+  const found = await openPulls(
+    cwd,
+    p.repository,
+    p.url,
+    undefined,
+    withDescription,
+  );
   if (found.length !== 1)
     throw new HttpError(409, "Expected an open pull request");
-  return found[0]!.headSha;
+  return found[0]!;
+}
+export async function headFor(cwd: string, url: string) {
+  return (await openPull(cwd, url)).headSha;
 }
 export async function reviewPatch(cwd: string, url: string, head: string) {
+  return (await reviewSource(cwd, url, head, false)).patch;
+}
+export async function reviewSource(
+  cwd: string,
+  url: string,
+  head: string,
+  withDescription: boolean,
+) {
   const patch = await ghRunner(cwd, ["pr", "diff", url, "--color", "never"]);
   if (!patch || Buffer.byteLength(patch) > 100_000)
     throw new HttpError(422, "Review needs a non-empty patch under 100 KB");
-  if ((await headFor(cwd, url)) !== head)
-    throw new HttpError(409, "PR changed before review");
-  return patch;
+  const pr = await openPull(cwd, url, withDescription);
+  if (pr.headSha !== head) throw new HttpError(409, "PR changed before review");
+  return { patch, pullRequest: pr.description };
 }
