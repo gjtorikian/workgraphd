@@ -5,7 +5,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { HttpError } from "../httpError.ts";
-import { reviewSource, headFor, inspectChecks } from "../github.ts";
+import {
+  editRevision,
+  reviewSource,
+  headFor,
+  inspectChecks,
+} from "../github.ts";
 import { pullLinks } from "./slackReview.ts";
 import {
   instructionsFor,
@@ -30,7 +35,12 @@ import {
   runPrivate,
   type LocalResult,
 } from "./privateWorkflow.ts";
-import { publish, type Deliver, type DeliverySource } from "./delivery.ts";
+import {
+  publish,
+  resultDiff,
+  type Deliver,
+  type DeliverySource,
+} from "./delivery.ts";
 import { planAt, planningFor } from "./view.ts";
 import { eventsOf, recordMessageUsage } from "./observer.ts";
 import { linkedPull, pullSummary } from "./pulls.ts";
@@ -70,7 +80,18 @@ type Turn = {
   headSha?: string;
   freshReview?: boolean;
 };
+// Frozen at confirmation. A later reply, archive or re-review on the source
+// card cannot change the task or the evidence used for its initial plan.
+type EditSource = {
+  issueId: string;
+  url: string;
+  headSha: string;
+  changedPaths?: string[];
+  subscription?: string;
+  findings: string;
+};
 type Task = {
+  edits?: EditSource;
   id: string;
   plan: RunAction;
   local?: LocalResult;
@@ -163,6 +184,22 @@ function terminate(child: ChildProcess) {
     } catch {}
   }
   child.kill("SIGKILL");
+}
+
+// Only collapse whole, unqualified references to the same saved findings.
+// Keep arbitrary text (including severity, filenames and delivery intent) exact.
+function editKey(description: string) {
+  const request =
+    /^Edit https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/\d+ · (.+)$/.exec(
+      description,
+    )?.[1];
+  const generic =
+    request &&
+    /^(?:(?:can|could|would) you )?(?:please )?(?:make|apply|implement|do)( and push)? (?:the|these|those) (?:changes|edits|fixes)( and push)?[.!?]*$/i.exec(
+      request.trim().replace(/\s+/g, " "),
+    );
+  if (!generic) return description;
+  return generic[1] || generic[2] ? "all with push requested" : "all local";
 }
 
 function pool(t: Task) {
@@ -420,6 +457,14 @@ export class Tasks {
       !["CLOSED", "MERGED"].includes(pullRequest?.state ?? "")
     )
       actions.push("review-again");
+    if (
+      actions.includes("review-again") &&
+      t.state === "delivered" &&
+      !pullRequest?.changed &&
+      t.review?.context?.kind === "head" &&
+      t.review.context.commit === t.review.headSha
+    )
+      actions.push("review-edits");
     const attention =
       active || done
         ? undefined
@@ -471,6 +516,10 @@ export class Tasks {
         mode: t.plan.mode,
         paths: t.plan.paths,
         reviewContext: t.review?.context,
+        editSource: t.edits && {
+          issueId: t.edits.issueId,
+          headSha: t.edits.headSha,
+        },
         after: t.plan.after ?? [],
         batchId: t.review?.batchId,
         ...(t.state === "queued"
@@ -559,7 +608,19 @@ export class Tasks {
   }
   deliverySource(id: string): DeliverySource {
     const t = this.get(id);
-    if (t.closed || t.state !== "verified" || !t.local)
+    if (t.closed)
+      throw new HttpError(409, "No reviewed implementation awaiting delivery.");
+    return this.reviewedSource(t);
+  }
+  // Archiving removes delivery authority, but the reviewed tree is still
+  // useful. Only return the diff after checking the same proof as delivery.
+  diff(id: string) {
+    const source = this.reviewedSource(this.get(id));
+    return { target: source.target, diff: resultDiff(source) };
+  }
+  private reviewedSource(t: Task): DeliverySource {
+    const id = t.id;
+    if (t.state !== "verified" || !t.local)
       throw new HttpError(409, "No reviewed implementation awaiting delivery.");
     // The preview reads the issue and its proof synchronously. A publication
     // reopens both after each async step so a stale proof cannot be reused.
@@ -653,11 +714,175 @@ export class Tasks {
       executionId: turn.run,
     }));
   }
-  private validate(plan: RunAction, review?: Task["review"]) {
+  // Never run in the source tree or inherit the branch currently checked out
+  // there. A detached private copy has no destination for automatic delivery.
+  private editPlan(source: EditSource, description: string): RunAction {
+    const { url, headSha, subscription } = source;
+    const base = reviewPlan(this.registry, url, subscription);
+    if (
+      base.paths.length !== 1 ||
+      !reviewContext(base.paths[0]!, headSha, undefined, {
+        kind: "head",
+        commit: headSha,
+      })
+    )
+      throw new HttpError(
+        409,
+        "The reviewed commit is unavailable in the named checkout. Fetch it and preview again.",
+      );
+    return {
+      kind: "run",
+      description,
+      mode: "workflow",
+      paths: base.paths,
+      baseCommit: headSha,
+      workspaceVersion: hash(
+        "review-edits",
+        base.workspaceVersion,
+        url,
+        headSha,
+      ),
+    };
+  }
+
+  private editsFor(target: Target, instructions: string) {
+    if (target.projectId !== TASKS)
+      throw new HttpError(400, "Choose a review task.");
+    const t = this.get(target.issueId);
+    const card = this.card(t);
+    const pr = card.pullRequest;
+    if (
+      !t.review ||
+      t.closed ||
+      t.state !== "delivered" ||
+      version(t) !== target.version ||
+      pr?.changed ||
+      pr?.state === "CLOSED" ||
+      pr?.state === "MERGED"
+    )
+      throw new HttpError(
+        409,
+        "Review changed or unavailable. Review the current PR before starting edits.",
+      );
+    if (t.plan.paths.length !== 1)
+      throw new HttpError(
+        409,
+        "This review has no checkout. Name the repository and review it again before editing.",
+      );
+    if (!card.actions.includes("review-edits"))
+      throw new HttpError(
+        409,
+        "Review the PR with its head available in the named checkout before editing.",
+      );
+    this.validate(t.plan, t.review);
+    const { url, headSha, subscription } = t.review;
+    // Take the initial review on this revision and the latest exchange. This
+    // keeps references like "fix that test" meaningful without forwarding
+    // earlier revisions, raw tool calls or the PR patch as instructions.
+    const turns = t.turns.slice(
+      Math.max(
+        0,
+        t.turns.findLastIndex((x) => x.freshReview),
+      ),
+    );
+    const selected = turns.length > 2 ? [turns[0]!, turns.at(-1)!] : turns;
+    const source: EditSource = {
+      issueId: t.id,
+      url,
+      headSha,
+      subscription,
+      findings: JSON.stringify(
+        selected.map(({ input, output }) => ({
+          input: clean(input, 2000),
+          output: output && clean(output, 12000),
+        })),
+      ),
+    };
+    const plan = this.editPlan(source, "Edit " + url + " · " + instructions);
+    const action = {
+      kind: "review-edits",
+      target,
+      instructions,
+      url,
+      headSha,
+      workspaceVersion: plan.workspaceVersion,
+    };
+    return { plan, source, action };
+  }
+  previewEdits(target: Target, instructions: string) {
+    const { plan, action } = this.editsFor(target, instructions);
+    return {
+      label: "Local edits in a separate checkout",
+      location: plan.paths[0]!,
+      action,
+    };
+  }
+  async startEdits(action: Control, r: Receipt) {
+    const preview = () => {
+      const fresh = this.editsFor(action.target!, action.instructions!);
+      if (hash(fresh.action) !== hash(action))
+        throw new HttpError(409, "Review or workspace changed. Preview again.");
+      return fresh;
+    };
+    const { url, headSha } = preview().action;
+    const changedPaths = await editRevision(
+      process.env.WORKGRAPHD_STATE_DIR!,
+      url,
+      headSha,
+    );
+    const { plan, source } = preview();
+    source.changedPaths = changedPaths;
+    // A second Enter can arrive with a new command ID. Reuse the first
+    // checkout even if it already reached a decision while the UI refreshed.
+    const existing = this.all().find(
+      (t) =>
+        t.edits?.issueId === source.issueId &&
+        t.plan.workspaceVersion === plan.workspaceVersion &&
+        (t.plan.description === plan.description ||
+          (t.edits.findings === source.findings &&
+            editKey(t.plan.description) === editKey(plan.description))) &&
+        (running(t) || t.state === "decision" || t.state === "verified"),
+    );
+    if (existing) {
+      // A task created before we recorded the PR's paths can now discover
+      // its checks. Retry that preflight only on an explicit edit request.
+      if (
+        existing.needsCheck &&
+        !existing.local &&
+        !existing.edits?.changedPaths &&
+        changedPaths
+      ) {
+        return this.submit(
+          {
+            kind: "answer",
+            target: this.card(existing).target,
+            decisionId: latest(existing).run,
+            instructions: "/check auto",
+          },
+          r,
+          { changedPaths },
+        );
+      }
+      r.results.push({
+        projectId: TASKS,
+        issueId: existing.id,
+        outcome: "existing",
+      });
+      r.summary = "Already requested. Continue in tasks/" + existing.id + ".";
+      return;
+    }
+    this.submit(plan, r, { edits: source });
+  }
+  private validate(
+    plan: RunAction,
+    review?: Task["review"],
+    edits?: EditSource,
+  ) {
     // A queued review may have lost its named checkout. Existing patch-only
     // conversations never gain local tools via a subsequent follow-up.
-    const fresh =
-      review && plan.paths.length
+    const fresh = edits
+      ? this.editPlan(edits, plan.description)
+      : review && plan.paths.length
         ? {
             ...reviewPlan(this.registry, review.url, review.subscription),
             ...(plan.after?.length ? { after: plan.after } : {}),
@@ -681,7 +906,7 @@ export class Tasks {
       workspaceVersion
     )
       throw new HttpError(409, "Review workspace changed. Preview again.");
-    this.submit(plan, r, { url, headSha });
+    this.submit(plan, r, { review: { url, headSha } });
   }
   reviewBatch(batch: ReviewBatch, r: Receipt) {
     if (this.stopped) throw new HttpError(503, "The host is stopping.");
@@ -762,6 +987,29 @@ export class Tasks {
     if (!action.target || action.target.projectId !== TASKS)
       throw new HttpError(400, "Choose a host task.");
     const t = this.get(action.target.issueId);
+    if (
+      action.kind === "answer" &&
+      t.edits &&
+      t.needsCheck &&
+      /^\/check[ \t]+auto$/.test(action.instructions?.trim() ?? "")
+    ) {
+      if (
+        version(t) !== action.target.version ||
+        action.decisionId !== latest(t).run
+      )
+        throw new HttpError(409, "Question changed.");
+      const changedPaths = await editRevision(
+        process.env.WORKGRAPHD_STATE_DIR!,
+        t.edits.url,
+        t.edits.headSha,
+      );
+      if (!changedPaths)
+        throw new HttpError(
+          409,
+          "Cannot identify the changed packages. Supply /check followed by a command.",
+        );
+      return this.submit(action, r, { changedPaths });
+    }
     const explicit = action.kind === "review-again";
     const fresh =
       explicit ||
@@ -815,24 +1063,34 @@ export class Tasks {
     );
     if (explicit && !typed && action.headSha !== head)
       throw new HttpError(409, "PR changed. Preview the latest commit again.");
-    this.submit(action, r, undefined, head);
+    this.submit(action, r, { freshHead: head });
   }
 
   submit(
     action: RunAction | Control,
     r: Receipt,
-    review?: Task["review"],
-    freshHead?: string,
+    {
+      review,
+      freshHead,
+      edits,
+      changedPaths,
+    }: {
+      review?: Task["review"];
+      freshHead?: string;
+      edits?: EditSource;
+      changedPaths?: string[];
+    } = {},
   ) {
     if (this.stopped) throw new HttpError(503, "The host is stopping.");
     let t: Task;
     if ("paths" in action) {
-      this.validate(action);
+      this.validate(action, undefined, edits);
       for (const id of action.after ?? []) this.get(id);
       t = {
         id: taskId(),
         plan: action,
         review,
+        edits,
         state: "queued",
         revision: 0,
         closed: false,
@@ -869,18 +1127,24 @@ export class Tasks {
       } else {
         if (action.kind === "answer" && action.decisionId !== latest(t).run)
           throw new HttpError(409, "Question changed.");
-        this.validate(t.plan, t.review);
+        this.validate(t.plan, t.review, t.edits);
         let input =
           action.kind === "resume" ? latest(t).input : action.instructions!;
         if (action.kind === "answer" && t.needsCheck) {
           const command = /^\/check[ \t]+(.+)$/.exec(input.trim())?.[1];
-          const parsed = cleanCheck({ command });
-          if ("problem" in parsed || !parsed.check)
-            throw new HttpError(
-              400,
-              "Use /check followed by one verification command on a single line.",
-            );
-          t.checkCommand = parsed.check.command;
+          if (command === "auto" && t.edits) {
+            if (!changedPaths)
+              throw new HttpError(409, "Refresh this check request.");
+            t.edits.changedPaths = changedPaths;
+          } else {
+            const parsed = cleanCheck({ command });
+            if ("problem" in parsed || !parsed.check)
+              throw new HttpError(
+                400,
+                "Use /check followed by one verification command on a single line.",
+              );
+            t.checkCommand = parsed.check.command;
+          }
           t.needsCheck = false;
           // The answer configures this task. Never give it to the model as
           // an instruction or replace the original implementation request.
@@ -990,7 +1254,7 @@ export class Tasks {
         break;
       }
       try {
-        this.validate(t.plan, t.review);
+        this.validate(t.plan, t.review, t.edits);
         this.budget.starting();
         remaining--;
         available[group]--;
@@ -1040,11 +1304,14 @@ export class Tasks {
         input: latest(t).input,
         commandId: latest(t).run,
         checkCommand: t.checkCommand,
+        reviewEdits: t.edits,
         local: t.local,
-        prerequisites: deps.map((d) => ({
-          id: d.id,
-          result: latest(d).output?.slice(0, 6000),
-        })),
+        prerequisites: t.edits
+          ? [{ id: t.edits.issueId, result: t.edits.findings }]
+          : deps.map((d) => ({
+              id: d.id,
+              result: latest(d).output?.slice(0, 6000),
+            })),
         journal: this.j,
         registry: this.registry,
         triage: this.triage,
@@ -1088,7 +1355,7 @@ export class Tasks {
           checksUrl,
         ).catch(() => ({ url: checksUrl, unavailable: true as const }));
         if (!this.stopped && version(this.get(t.id)) === version(t)) {
-          this.validate(t.plan, t.review);
+          this.validate(t.plan, t.review, t.edits);
           this.run(t, deps, undefined, checks);
         }
         return;
@@ -1121,7 +1388,7 @@ export class Tasks {
       }
       if (!this.stopped && version(this.get(t.id)) === version(t)) {
         // The GitHub call can outlive a change to the alias or its origin.
-        this.validate(t.plan, t.review);
+        this.validate(t.plan, t.review, t.edits);
         if (source && t.plan.paths.length) {
           const context = reviewContext(
             t.plan.paths[0]!,

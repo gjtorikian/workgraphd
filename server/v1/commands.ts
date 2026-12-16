@@ -159,7 +159,7 @@ export class Commands {
           conflict("Inspect unresolved command");
         const request = ["run", "create"].includes(a.kind)
           ? a.description
-          : ["follow-up", "answer"].includes(a.kind)
+          : ["follow-up", "answer", "review-edits"].includes(a.kind)
             ? a.instructions
             : undefined;
         const push = pushRequest(request);
@@ -173,7 +173,10 @@ export class Commands {
           conflict(
             "Nothing pushed. Use push on a linked existing branch. For a new PR, preview the verified change with workg deliver REF.",
           );
-        if (a.kind === "follow-up" && mergeIntent(request))
+        if (
+          ["follow-up", "review-edits"].includes(a.kind) &&
+          mergeIntent(request)
+        )
           conflict(
             "Nothing merged. Open the PR review for the current commit and confirm the merge there. This task is unchanged.",
           );
@@ -181,7 +184,11 @@ export class Commands {
           conflict(
             'Use "make a PR" on its own once the change is verified. Workgraph tracks checks after publication. This request started nothing.',
           );
-        if (a.kind === "review-batch") {
+        if (a.kind === "review-edits") {
+          if (!this.view.tasks || p !== TASKS)
+            throw new HttpError(400, "Choose a private review task.");
+          await this.view.tasks.startEdits(a, receipt);
+        } else if (a.kind === "review-batch") {
           if (!this.view.tasks)
             throw new HttpError(403, "Private review batches unavailable.");
           const fresh = await planReviews(this.view, a.description!);

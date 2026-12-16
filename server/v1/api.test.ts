@@ -1789,6 +1789,56 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
   }
   const submit = (action: object, commandId = randomUUID()) =>
     post({ hostId, commandId, action });
+  it("shows only the verified diff of an archived task and keeps delivery disabled", async () => {
+    const { git, change, calls } = await result();
+    const baseCommit = git("rev-parse", "HEAD");
+    const taskId = "t-bbbbbbbbbbb";
+    const route = "/projects/tasks/issues/" + taskId;
+    const state = path.join(tmp.root, "state");
+    await stop();
+    fs.cpSync(dir, path.join(state, "tasks", taskId, "checkout"), {
+      recursive: true,
+    });
+    const j = new Journal(path.join(state, "state.db"), () => {});
+    j.db.prepare("INSERT INTO host_tasks VALUES (?,?)").run(
+      taskId,
+      JSON.stringify({
+        id: taskId,
+        plan: {
+          mode: "workflow",
+          paths: [dir],
+          description: "Edit notes",
+          baseCommit,
+        },
+        state: "verified",
+        closed: true,
+        revision: 1,
+        local: { issueId: change, publishable: true },
+        turns: [
+          {
+            at: new Date().toISOString(),
+            run: "example",
+            input: "Edit",
+            output: "Done",
+          },
+        ],
+      }),
+    );
+    j.close();
+    await up(true);
+    const { issue } = await get(route);
+    expect(issue.displayState).toBe("done");
+    expect(issue.actions).not.toContain("deliver");
+    const effects = calls();
+    const diff = await get(route + "/diff");
+    expect(diff.target).toEqual(issue.target);
+    expect(diff.diff).toContain("+reviewed");
+    expect(diff.diff).not.toContain("private draft");
+    expect((await fetch(base + route + "/delivery", { headers })).status).toBe(
+      409,
+    );
+    expect(calls()).toEqual(effects);
+  });
   it("keeps an explicitly archived result out of the Inbox while the PR stays open", async () => {
     const { change, pathFor, calls } = await result(false, true);
     const { issue } = await get(pathFor);
@@ -3570,6 +3620,245 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
       expect(failure.choices).toBeUndefined();
     }
   });
+
+  it("previews local edits and starts a distinct workflow only on the reviewed commit", async () => {
+    const { checkout, git, add } = namedReviewFixture();
+    const gh = path.join(tmp.root, "gh");
+    const stub = fs.readFileSync(gh, "utf8");
+    const head = git("rev-parse", "HEAD");
+    fs.writeFileSync(gh, stub.replaceAll("b".repeat(40), head));
+    await up(true);
+    const single = await preview({
+      description: "can you review " + reviewUrl + "/changes ?",
+    });
+    expect(single.choices[0].action).toMatchObject({
+      kind: "review",
+      url: reviewUrl,
+      headSha: head,
+    });
+    const patchOnly = await submit(
+      (await preview({ description: reviewUrl })).choices[0].action,
+    );
+    const patch = await waitFor(patchOnly.body.results[0].issueId, "delivered");
+    expect((await submit(add)).status).toBe(200);
+    expect(
+      (
+        await preview({
+          reviewTarget: patch.issue.target,
+          description: "Fix the test",
+        })
+      ).choices,
+    ).toBeUndefined();
+    const review = await submit(
+      (await preview({ description: reviewUrl })).choices[0].action,
+    );
+    const original = await waitFor(review.body.results[0].issueId, "delivered");
+    const follow = await submit({
+      kind: "follow-up",
+      target: original.issue.target,
+      instructions: "Which test should I change?",
+    });
+    expect(follow.status).toBe(200);
+    const answered = await waitFor(original.issue.target.issueId, "delivered");
+    const reviewTarget = answered.issue.target;
+    const req = { description: "Fix that test", reviewTarget };
+    const count = (await get("/work")).issues.length;
+    const { action, location } = (await preview(req)).choices[0];
+    expect(location).toBe(checkout);
+    expect(action).toMatchObject({
+      kind: "review-edits",
+      target: reviewTarget,
+      instructions: req.description,
+      headSha: head,
+      url: reviewUrl,
+    });
+    expect((await get("/work")).issues).toHaveLength(count);
+    headers["X-Workgraph-Client"] = "slack";
+    try {
+      expect((await preview(req)).choices).toBeUndefined();
+      expect((await submit(action)).status).toBe(403);
+    } finally {
+      delete headers["X-Workgraph-Client"];
+    }
+    for (const extra of [
+      { paths: [dir] },
+      { scratch: true },
+      { readOnly: true },
+      { after: ["task"] },
+    ])
+      expect((await preview({ ...req, ...extra })).choices).toBeUndefined();
+    for (const change of [
+      { workspaceVersion: "wrong" },
+      { headSha: "d".repeat(40) },
+      { target: { ...reviewTarget, version: "new" } },
+      { instructions: "push" },
+      { instructions: "fix and push" },
+      { instructions: "merge it" },
+    ])
+      expect((await submit({ ...action, ...change })).status).toBe(409);
+    fs.writeFileSync(gh, stub);
+    expect((await submit(action)).status).toBe(409);
+    expect((await get("/work")).issues).toHaveLength(count);
+    fs.writeFileSync(gh, stub.replaceAll("b".repeat(40), head));
+    fs.writeFileSync(path.join(checkout, "notes.txt"), "later commit");
+    git("commit", "-am", "Later change");
+    fs.writeFileSync(path.join(checkout, "notes.txt"), "uncommitted");
+    const key = randomUUID();
+    const accepted = await submit(action, key);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(await submit(action, key)).toEqual(accepted);
+    const id = accepted.body.results[0].issueId;
+    expect(id).not.toBe(reviewTarget.issueId);
+    const edit = await waitFor(id, "decision");
+    expect(edit.issue.task.mode).toBe("workflow");
+    expect(edit.issue.task.editSource).toEqual({
+      issueId: reviewTarget.issueId,
+      headSha: head,
+    });
+    expect(original.issue.task.editSource).toBeUndefined();
+    expect(edit.issue.attention.summary).toContain("No check detected");
+    // A second submission is a different command, but the edit request
+    // still has a live checkout. Don't create another one.
+    expect((await submit(action)).body.results).toEqual([
+      { projectId: "tasks", issueId: id, outcome: "existing" },
+    ]);
+    expect((await get("/work")).issues).toHaveLength(count + 1);
+    expect(edit.issue.actions).not.toContain("deliver");
+    expect(edit.workspace).not.toBe(checkout);
+    expect(
+      fs.readFileSync(path.join(edit.workspace, "notes.txt"), "utf8"),
+    ).toBe("original\n");
+    expect(fs.readFileSync(path.join(checkout, "notes.txt"), "utf8")).toBe(
+      "uncommitted",
+    );
+    expect(
+      (await waitFor(reviewTarget.issueId, "delivered")).issue.target,
+    ).toEqual(reviewTarget);
+    expect((await get("/work")).projects).toHaveLength(1);
+    const launch = async (description: string) => {
+      const choice = (await preview({ description, reviewTarget })).choices[0];
+      return (await submit(choice.action)).body.results[0];
+    };
+    const first = await launch("can you make and push those fixes");
+    expect(first.issueId).not.toBe(id);
+    expect(await launch("can you make and push those edits")).toEqual({
+      ...first,
+      outcome: "existing",
+    });
+    expect((await launch("can you make those edits")).issueId).not.toBe(
+      first.issueId,
+    );
+    expect(
+      (await launch("can you make and push those MEDIUM edits")).issueId,
+    ).not.toBe(first.issueId);
+    // The fixture does not install pi-workgraph. Verify the handoff in
+    // the copy's issue store before the missing coordinator stops it.
+    expect(
+      (
+        await submit({
+          kind: "answer",
+          target: edit.issue.target,
+          decisionId: edit.issue.attention.decisionId,
+          instructions: "/check make test",
+        })
+      ).status,
+    ).toBe(200);
+    const stopped = await waitFor(id, "failed");
+    expect(stopped.issue.attention.summary).toContain(
+      "pi-workgraph is not installed",
+    );
+    const [item] = listIssues(edit.workspace)!;
+    expect(item!.description).toContain("Fix that test");
+    expect(item!.description).toContain("Read source");
+    expect(item!.description).toContain("Which test should I change?");
+    expect(item!.description).not.toContain("/check");
+    expect(item!.metadata.workgraph_check).toBe("make test");
+    expect(fs.existsSync(path.join(checkout, ".workgraph"))).toBe(false);
+  }, 15000);
+
+  it.each(["start", "answer", "resubmit"])(
+    "verifies scoped review edits in the changed package on %s",
+    async (how) => {
+      const { checkout, git, add } = namedReviewFixture();
+      const oldHead = git("rev-parse", "HEAD");
+      const dir = path.join(checkout, "packages/docs");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test" } }),
+      );
+      fs.writeFileSync(path.join(dir, "package-lock.json"), "{}");
+      fs.writeFileSync(path.join(dir, "guide.md"), "# Guide");
+      git("add", "packages");
+      git("commit", "-qm", "Add guide");
+      const head = git("rev-parse", "HEAD");
+      const pi = path.join(tmp.root, "pi");
+      fs.writeFileSync(
+        pi,
+        fs.readFileSync(pi, "utf8").replaceAll(oldHead, head),
+      );
+      const gh = path.join(tmp.root, "gh");
+      const stub = fs.readFileSync(gh, "utf8").replaceAll("b".repeat(40), head);
+      const report = (count: number) =>
+        fs.writeFileSync(
+          gh,
+          stub.replaceAll(
+            '"state":"OPEN"',
+            '"state":"OPEN","files":[{"path":"packages/docs/guide.md"}],"changedFiles":' +
+              count,
+          ),
+        );
+      // A partial list must not cause just one package to be checked.
+      report(how === "start" ? 1 : 2);
+      await up(true);
+      expect((await submit(add)).status).toBe(200);
+      const reviewed = await submit(
+        (await preview({ description: reviewUrl })).choices[0].action,
+      );
+      const original = await waitFor(
+        reviewed.body.results[0].issueId,
+        "delivered",
+      );
+      const countBeforeEdit = (await get("/work")).issues.length;
+      const description = "Handle all the MEDIUM/LOW work";
+      const { action } = (
+        await preview({ reviewTarget: original.issue.target, description })
+      ).choices[0];
+      const started = await submit(action);
+      expect(started.status).toBe(200);
+      const id = started.body.results[0].issueId;
+      if (how !== "start") {
+        const pending = await waitFor(id, "decision");
+        const answer = {
+          kind: "answer",
+          target: pending.issue.target,
+          decisionId: pending.issue.attention.decisionId,
+          instructions: "/check   auto",
+        };
+        expect((await submit(answer)).status).toBe(409);
+        report(1);
+        const accepted = await submit(how === "answer" ? answer : action);
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(accepted.body.results[0].issueId).toBe(id);
+      }
+      // This fixture has no coordinator. Check the actual handoff on disk.
+      const stopped = await waitFor(id, "failed");
+      expect(stopped.issue.attention.summary).toContain(
+        "pi-workgraph is not installed",
+      );
+      const [item] = listIssues(stopped.workspace)!;
+      expect(item!.metadata.workgraph_check).toBe(
+        "(cd packages/docs && (test -f node_modules/.package-lock.json || npm ci) && npm test)",
+      );
+      expect(item!.description).toContain(description);
+      expect(item!.description).toContain("severity filters");
+      expect(item!.description).toContain("Read source");
+      expect(item!.description).not.toContain("/check");
+      expect((await get("/work")).issues).toHaveLength(countBeforeEdit + 1);
+      expect(fs.existsSync(path.join(checkout, ".workgraph"))).toBe(false);
+    },
+    15000,
+  );
 
   it("uses a named checkout for a read-only review without subscribing, polling or starting a coordinator", async () => {
     const { checkout, git, add } = namedReviewFixture();

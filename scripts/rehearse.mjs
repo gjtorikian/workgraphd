@@ -9,7 +9,13 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline/promises";
-import { query, scratch, seed, stored } from "../server/testStore.ts";
+import {
+  query,
+  scratch,
+  seed,
+  stored,
+  writeTestCapacity,
+} from "../server/testStore.ts";
 import { closeAllStores } from "../server/store.ts";
 import { coerceFile } from "../server/registry.ts";
 import { Journal } from "../server/v1/journal.ts";
@@ -27,6 +33,7 @@ process.umask(0o077);
 const tmp = scratch(),
   dir = tmp.repo("demo"),
   root = tmp.root;
+const capacity = writeTestCapacity(root);
 const daemon = fileURLToPath(new URL("../bin/workgraphd", import.meta.url));
 const profile = path.join(root, "profile.json");
 const platformUrl = "https://github.com/example/platform/pull/17";
@@ -113,11 +120,15 @@ function closeInbox() {
   binding = undefined;
 }
 async function start() {
-  child = spawn(process.execPath, [daemon, "serve", "--active"], {
-    cwd: dir,
-    env,
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+  child = spawn(
+    process.execPath,
+    ["--import", capacity, daemon, "serve", "--active"],
+    {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+    },
+  );
   await Promise.race([
     once(child.stdout, "data", { signal: AbortSignal.timeout(15000) }),
     once(child, "exit").then(() => {
@@ -133,6 +144,15 @@ async function stop() {
   }
 }
 
+async function waitForReview(ref) {
+  const deadline = Date.now() + 20_000;
+  do {
+    const shown = work(["show", ref]);
+    if (shown.review && shown.issue.attention?.kind === "review-ready") return;
+    await delay(100);
+  } while (Date.now() < deadline);
+  throw Error(`Sample review did not finish for ${ref}`);
+}
 // Load the real bot adapters only when given a local checkout. All inputs,
 // the seen file and the recipient belong to the disposable rehearsal.
 async function exerciseBot(checkout, issueId, url) {
@@ -227,6 +247,9 @@ async function exerciseBot(checkout, issueId, url) {
   assert.equal(imports.length, 1);
   const first = work(["command", imports[0]]);
   assert.equal(first.results.at(-1).outcome, "review-queued");
+  // The CLI will resolve this same PR next. Let the simulated Slack review
+  // settle so its completion cannot invalidate the CLI's preview mid-submit.
+  await waitForReview("demo/" + first.results[0].issueId);
   return {
     async ready(ref) {
       assert.equal(ref, "demo/" + first.results[0].issueId);
@@ -309,7 +332,7 @@ async function exerciseBot(checkout, issueId, url) {
         "git@github.com:example/platform.git",
       ]);
       const preview = () => work(["run", "--preview", platformUrl]).choices[0];
-      assert.equal(preview().label, "Private patch review");
+      assert.equal(preview().label, "Private review · patch only");
       const name = "sample monorepo";
       assert.equal(
         work(["workspaces", "add", remote, "--name", name]).state,
@@ -347,13 +370,112 @@ async function exerciseBot(checkout, issueId, url) {
       assert.equal(work(["inbox"]).projects.length, 1);
       assert.equal(work(["workspaces", "remove", name]).state, "applied");
       assert.deepEqual(work(["workspaces"]), []);
-      assert.equal(preview().label, "Private patch review");
+      assert.equal(preview().label, "Private review · patch only");
       assert.deepEqual(fs.readdirSync(remote), [".git"]);
       console.log(
         "Passed on-demand read-only Slack review, one compact DM and alias removal without subscription.",
       );
     },
   };
+}
+
+// Compare the exact operator actions emitted by the shell and the native
+// picker before exercising the handoff on a disposable local repository.
+async function exerciseReviewEdits(platform) {
+  const source = tmp.repo("edits");
+  const git = (...args) => run("git", ["-C", source, ...args]).trim();
+  git("init", "-q");
+  git(
+    "-c",
+    "user.name=Example",
+    "-c",
+    "user.email=dev@example.com",
+    "commit",
+    "-qm",
+    "Reviewed commit",
+    "--allow-empty",
+  );
+  git("remote", "add", "origin", "git@github.com:example/platform.git");
+  const head = git("rev-parse", "HEAD");
+  write("platform.json", JSON.stringify({ ...platform, headRefOid: head }));
+  work(["workspaces", "add", source, "--name", "sample docs"]);
+  const diagnostic = "Why is " + platformUrl + " failing?";
+  const homePath = "~/" + path.relative(root, source);
+  for (const description of [
+    diagnostic,
+    diagnostic + " dir is at " + homePath,
+    "Why does CI on " + platformUrl + " fail? The dir is " + homePath,
+    diagnostic + " --cwd " + homePath,
+  ]) {
+    const [choice] = work(["run", "--preview", description]).choices;
+    assert.equal(choice.action.description, description);
+    assert.equal(choice.action.mode, "inspect");
+    assert.deepEqual(choice.action.paths, [source]);
+    assert.match(choice.label, /GitHub checks/);
+  }
+  const queued = work(["review", platformUrl]);
+  const ref = "tasks/" + queued.results[0].issueId;
+  const show = (id) => work(["show", id]);
+  for (let i = 0; i < 50 && !show(ref).result; i++) await delay(100);
+  const { issue } = show(ref);
+  assert.ok(issue.actions.includes("review-edits"));
+  const before = work(["inbox"]);
+  const question = {
+    hostId: before.hostId,
+    target: issue.target,
+    instructions: "Why did this fail?",
+  };
+  assert.equal(work(["rex", "edit-preview"], question).askOnly, true);
+  const instructions = "Handle all the MEDIUM/LOW work";
+  const fromRex = work(["rex", "edit-preview"], { ...question, instructions });
+  assert.equal(fromRex.startLocal, true);
+  assert.equal(
+    work(["rex", "edit-preview"], { ...question, instructions, explicit: true })
+      .startLocal,
+    false,
+  );
+  const fromCLI = work(["fix", ref, instructions, "--preview"]);
+  assert.deepEqual(fromRex.action, fromCLI.action);
+  assert.deepEqual(
+    work(["follow", ref, instructions, "--preview"]).action,
+    fromCLI.action,
+  );
+  assert.equal(fromCLI.action.instructions, instructions);
+  assert.equal(fromCLI.action.kind, "review-edits");
+  assert.equal(fromRex.action.headSha, head);
+  assert.equal(fromRex.location, source);
+  assert.equal(work(["inbox"]).issues.length, before.issues.length);
+  const receipt = work(["fix", ref, instructions, "--yes"]);
+  assert.equal(receipt.state, "applied");
+  const edit = "tasks/" + receipt.results[0].issueId;
+  assert.notEqual(edit, ref);
+  // The empty repo has no test runner. Stop at the check question, before
+  // implementation, without calling a real model or any external service.
+  for (let i = 0; i < 50 && show(edit).issue.task.state !== "decision"; i++)
+    await delay(100);
+  const task = show(edit);
+  assert.deepEqual(task.issue.task.editSource, {
+    issueId: issue.target.issueId,
+    headSha: head,
+  });
+  assert.equal(task.issue.task.mode, "workflow");
+  assert.equal(task.issue.task.state, "decision");
+  assert.match(task.result, /\/check/);
+  const again = work(["follow", ref, instructions, "--yes"]);
+  assert.equal(again.results[0].outcome, "existing");
+  assert.equal(again.results[0].issueId, receipt.results[0].issueId);
+  assert.equal(work(["inbox"]).issues.length, before.issues.length + 1);
+  assert.notEqual(task.workspace, source);
+  assert.equal(
+    run("git", ["-C", task.workspace, "rev-parse", "HEAD"]).trim(),
+    head,
+  );
+  assert.deepEqual(show(ref).issue.target, issue.target);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.equal(work(["inbox"]).projects.length, before.projects.length);
+  console.log(
+    "Passed private review, matching Rex and shell previews, and isolated local edits.",
+  );
 }
 
 async function rehearse() {
@@ -432,12 +554,13 @@ async function rehearse() {
     body: "Sample pull request description",
     baseRefName: "main",
   };
+  write("platform.json", JSON.stringify(platform));
   write(
     "gh",
     [
       "#!/bin/sh",
       'if [ "$2" = view ] && [ "$3" = "' + platformUrl + '" ]; then',
-      "  echo '" + JSON.stringify(platform) + "'",
+      '  cat "$HOME/platform.json"',
       "  exit 0",
       "fi",
       'case "$1 $2" in',
@@ -522,9 +645,35 @@ async function rehearse() {
   const result = work(["review", "this"]);
   assert.equal(result.state, "applied");
   const ref = "demo/" + result.results[0].issueId;
-  for (let i = 0; i < 50 && !work(["show", ref]).review; i++) await delay(100);
+  await waitForReview(ref);
   assert(work(["tools", ref]).events.some((e) => e.kind === "tool-end"));
   await bot?.ready(ref);
+  if (!device) {
+    // The same gestures on a managed PR should keep its project and checks.
+    const { target } = work(["show", ref]).issue;
+    const request = { hostId: meta.hostId, target, instructions: "Why?" };
+    assert.equal(work(["rex", "edit-preview"], request).askOnly, true);
+    const question = work([
+      "follow",
+      ref,
+      "How should I handle the MEDIUM findings?",
+      "--preview",
+    ]);
+    assert.equal(question.action.kind, "review-again");
+    assert.deepEqual(question.action.target, target);
+    const instructions = "Handle all the MEDIUM/LOW work";
+    const rex = work(["rex", "edit-preview"], { ...request, instructions });
+    const shell = work(["fix", ref, instructions, "--preview"]);
+    assert.equal(rex.startLocal, true);
+    assert.deepEqual(
+      work(["follow", ref, instructions, "--preview"]).action,
+      shell.action,
+    );
+    assert.equal(rex.action.kind, "follow-up");
+    assert.deepEqual(rex.action.target, target);
+    assert.deepEqual(rex.action, shell.action);
+    assert.equal(rex.location, ref);
+  }
   const snapshot = work(["inbox"]);
   const target = snapshot.issues.find((x) => x.target.issueId === id).target;
   const req = {
@@ -624,7 +773,10 @@ async function rehearse() {
   await start();
   assert.deepEqual(work(["command", receipt.commandId]), receipt);
   await bot?.restart();
-  if (!device) await bot?.workspace();
+  if (!device) {
+    await bot?.workspace();
+    await exerciseReviewEdits(platform);
+  }
   if (!device) assert.deepEqual(work(["submit"], req), receipt);
   const updated = work(["inbox", "--all"]);
   const resolved = updated.issues.find((x) => x.target.issueId === id);

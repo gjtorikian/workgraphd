@@ -76,6 +76,25 @@ describe("repoFacts", () => {
 });
 
 describe("resolveCheck", () => {
+  it("only tries changed packages when saved, Pi and root checks are absent", async () => {
+    let calls = 0;
+    const packages = async () => {
+      calls++;
+      return { command: "npm test", setup: "npm ci", from: "changed packages" };
+    };
+    const entry = plainRepo();
+    await resolveCheck(bunRepo(), null, packages);
+    await resolveCheck(entry, { command: "make test", setup: null }, packages);
+    expect(calls).toBe(0);
+    const { env } = await resolveCheck(entry, null, packages);
+    expect(sent(env)).toEqual({ command: "npm test", setup: "npm ci" });
+    write(entry.path, ".pi/workgraph.json", {
+      check: { command: "custom test" },
+    });
+    await resolveCheck(entry, null, packages);
+    expect(calls).toBe(1);
+  });
+
   it("works the check out from the repo and tells the run", async () => {
     const entry = bunRepo();
     const { view, env } = await resolveCheck(entry, null);

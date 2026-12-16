@@ -664,6 +664,13 @@ components:
             runningTasks: { type: array, items: { type: string } }
             queueLimit: { type: integer, minimum: 1 }
             queueReason: { type: string }
+            editSource:
+              type: object
+              description: Private review task and reviewed PR commit that originated this local edit.
+              required: [issueId, headSha]
+              properties:
+                issueId: { $ref: '#/components/schemas/Id' }
+                headSha: { $ref: '#/components/schemas/Sha' }
             reviewContext:
               type: object
               description: Local commit available to the named checkout review tools, independent of the pinned PR diff.
@@ -755,6 +762,8 @@ components:
         coverage: { type: string, enum: [full, partial, expired, unavailable] }
         coverageReason: { type: string }
         startedAt: { $ref: '#/components/schemas/Time' }
+        lastTool: { type: string }
+        toolCalls: { type: integer, minimum: 0 }
         lastActivityAt: { $ref: '#/components/schemas/Time' }
         queuePosition: { type: integer, minimum: 1 }
         summary: { type: string }
@@ -809,6 +818,7 @@ components:
             - { $ref: '#/components/schemas/Import' }
             - { $ref: '#/components/schemas/Review' }
             - { $ref: '#/components/schemas/ReviewBatch' }
+            - { $ref: '#/components/schemas/ReviewEdits' }
             - { $ref: '#/components/schemas/Answer' }
             - { $ref: '#/components/schemas/FollowUp' }
             - { $ref: '#/components/schemas/IssueControl' }
@@ -840,6 +850,7 @@ components:
       properties:
         hostId: { $ref: '#/components/schemas/Id' }
         description: { $ref: '#/components/schemas/Text' }
+        reviewTarget: { $ref: '#/components/schemas/Target', description: Preview edits from this review only. The host selects the source. }
         paths: { $ref: '#/components/schemas/Paths' }
         after: { $ref: '#/components/schemas/Prerequisites' }
         scratch: { type: boolean }
@@ -865,6 +876,7 @@ components:
                   - { $ref: '#/components/schemas/Run' }
                   - { $ref: '#/components/schemas/Review' }
                   - { $ref: '#/components/schemas/ReviewBatch' }
+                  - { $ref: '#/components/schemas/ReviewEdits' }
     Run:
       type: object
       additionalProperties: false
@@ -953,6 +965,18 @@ components:
           maxItems: 100
           items: { type: string, format: uri, pattern: '^https://' }
         instructions: { $ref: '#/components/schemas/Text' }
+    ReviewEdits:
+      type: object
+      description: Start a separate local workflow from an existing review at the exact reviewed PR commit.
+      additionalProperties: false
+      required: [kind, target, instructions, url, headSha, workspaceVersion]
+      properties:
+        kind: { const: review-edits }
+        target: { $ref: '#/components/schemas/Target' }
+        instructions: { $ref: '#/components/schemas/Text' }
+        url: { $ref: '#/components/schemas/PullUrl' }
+        headSha: { $ref: '#/components/schemas/Sha' }
+        workspaceVersion: { $ref: '#/components/schemas/Id' }
     ReviewBatch:
       type: object
       additionalProperties: false

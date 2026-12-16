@@ -1117,11 +1117,15 @@ export async function openPulls(
   repo: string,
   url?: string,
   branch?: string,
-  withDescription = false,
+  details: boolean | "files" = false,
 ) {
   const fields =
     "url,state,headRefOid,headRefName,headRepository,headRepositoryOwner" +
-    (url && withDescription ? ",title,body,baseRefName,baseRefOid" : "");
+    (url && details === "files"
+      ? ",changedFiles,files"
+      : url && details
+        ? ",title,body,baseRefName,baseRefOid"
+        : "");
   const raw = await ghRunner(
     cwd,
     url
@@ -1161,7 +1165,10 @@ export async function openPulls(
         headSha: text(row.headRefOid),
         headRepository: owner + "/" + name,
         headBranch: text(row.headRefName),
-        ...(url && withDescription
+        ...(url && details === "files"
+          ? { changedPaths: changedPaths(row) }
+          : {}),
+        ...(url && details === true
           ? {
               description: {
                 title: text(row.title).slice(0, 512),
@@ -1175,22 +1182,45 @@ export async function openPulls(
     ];
   });
 }
-async function openPull(cwd: string, url: string, withDescription = false) {
+// An incomplete file list cannot tell us which packages need checks.
+function changedPaths(row: Record<string, unknown>) {
+  if (
+    !Array.isArray(row.files) ||
+    row.files.length !== row.changedFiles ||
+    !row.files.length ||
+    row.files.length > 200
+  )
+    return;
+  const files = row.files.map((f) => (isRecord(f) ? text(f.path) : ""));
+  if (
+    files.every((f) => f && f.length <= 1024) &&
+    new Set(files).size === files.length
+  )
+    return files;
+}
+async function openPull(
+  cwd: string,
+  url: string,
+  details: boolean | "files" = false,
+) {
   const p = parsePullRequestUrl(url);
   if (!p) throw new HttpError(422, "Invalid PR");
-  const found = await openPulls(
-    cwd,
-    p.repository,
-    p.url,
-    undefined,
-    withDescription,
-  );
+  const found = await openPulls(cwd, p.repository, p.url, undefined, details);
   if (found.length !== 1)
     throw new HttpError(409, "Expected an open pull request");
   return found[0]!;
 }
 export async function headFor(cwd: string, url: string) {
   return (await openPull(cwd, url)).headSha;
+}
+export async function editRevision(cwd: string, url: string, reviewed: string) {
+  const pr = await openPull(cwd, url, "files");
+  if (pr.headSha !== reviewed)
+    throw new HttpError(
+      409,
+      "PR changed. Review the new commit before editing.",
+    );
+  return pr.changedPaths;
 }
 export async function reviewPatch(cwd: string, url: string, head: string) {
   return (await reviewSource(cwd, url, head, false)).patch;

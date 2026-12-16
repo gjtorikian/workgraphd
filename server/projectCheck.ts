@@ -20,6 +20,7 @@ import {
   detectCheck,
   ownProof,
   type CheckCommands,
+  type DetectedCheck,
   type ProjectCheck,
   type ProjectCheckView,
   type RepoFacts,
@@ -137,12 +138,15 @@ export interface ResolvedCheck {
 export async function resolveCheck(
   entry: RegistryEntry,
   saved: CheckCommands | null,
+  fallback?: () => Promise<DetectedCheck | null>,
 ): Promise<ResolvedCheck> {
   const [facts, settings] = await Promise.all([
     repoFacts(entry.path),
     settingsCheck(entry.path),
   ]);
-  const detected = detectCheck(facts);
+  const detected =
+    detectCheck(facts) ??
+    (!saved && !settings?.command && fallback ? await fallback() : null);
   const settingsSetup = settings?.carried.setup ?? null;
 
   let check: ProjectCheck | null = null;

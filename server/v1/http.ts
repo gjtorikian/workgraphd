@@ -137,6 +137,7 @@ export function api(app: Express, v: View, c: Commands) {
           ? [
               "host-tasks",
               "review-batches",
+              "review-edits",
               "review-latest",
               "manual-delivery",
               "pr-push",
@@ -166,6 +167,7 @@ export function api(app: Express, v: View, c: Commands) {
               (name) =>
                 !!v.tasks ||
                 (name !== "review-batch" &&
+                  name !== "review-edits" &&
                   name !== "run" &&
                   !name.startsWith("workspace-")),
             )
@@ -241,6 +243,24 @@ export function api(app: Express, v: View, c: Commands) {
     )
       throw new HttpError(400, "Invalid task request or wrong host.");
     const request = req.body as PlanRequest;
+    if (request.reviewTarget) {
+      if (
+        v.reviewSession ||
+        !v.active ||
+        req.get("X-Workgraph-Client") === "slack"
+      )
+        throw new HttpError(
+          403,
+          "Use the active operator Inbox for local edits.",
+        );
+      if (request.scratch || request.readOnly || request.paths || request.after)
+        throw new HttpError(400, "Local edits use only the reviewed checkout.");
+      const choice = v.tasks.previewEdits(
+        request.reviewTarget,
+        request.description,
+      );
+      return void res.json({ hostId, choices: [choice] });
+    }
     const automatic =
       !request.scratch && !request.paths?.length && !request.after?.length;
     // Reactions are a separate client. They already supply exact GitHub
@@ -315,6 +335,8 @@ export function api(app: Express, v: View, c: Commands) {
     });
   });
   r.get("/projects/:p/issues/:i/diff", (req, res) => {
+    if (req.params.p === TASKS && v.tasks)
+      return void res.json({ hostId, ...v.tasks.diff(req.params.i) });
     const source = v.deliverySource(req.params.p, req.params.i);
     res.json({ hostId, target: source.target, diff: resultDiff(source) });
   });
