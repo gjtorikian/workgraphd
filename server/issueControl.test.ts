@@ -117,6 +117,111 @@ describe("human issue controls", () => {
     ).toBeLessThan(order.indexOf("issue:ready"));
   });
 
+  it("accepts only the named diff guard on an explicit answer and keeps prior allowances", async () => {
+    const f = fixture(
+      {},
+      {
+        workgraph_decision_pending: true,
+        workgraph_decision_id: "guard-run-2",
+        workgraph_decision_gate: "unproven-tests",
+        workgraph_guard_allowed: "scope",
+      },
+    );
+    await followUpIssue(f.dir, f.id, " Allow ", stopped, "guard-run-2");
+    expect(f.row().metadata).toMatchObject({
+      workgraph_guard_allowed: "scope,unproven-tests",
+      workgraph_guard_allowed_by: expect.any(String),
+      workgraph_decision_pending: false,
+      workgraph_decision_gate: "",
+      workgraph_phase: "ready",
+    });
+    const audit = f
+      .comments()
+      .find((c) => c.startsWith("workgraph-lease decision-provided "))!;
+    expect(JSON.parse(audit.slice(audit.indexOf("{")))).toMatchObject({
+      decisionId: "guard-run-2",
+      gates: ["unproven-tests"],
+      allowed: true,
+    });
+  });
+
+  it.each([
+    ["guard-run-2", "unproven-tests", "allow."],
+    ["guard-run-2", "unproven-tests", "allow something else"],
+    ["guard-run-2", "review,check", "allow"],
+    ["guard-run-2", "", "allow"],
+    ["executor-1", "scope", "allow"],
+  ])(
+    "keeps other replies as instructions (%s, %s, %s)",
+    async (id, gate, input) => {
+      const f = fixture(
+        {},
+        {
+          workgraph_decision_pending: true,
+          workgraph_decision_id: id,
+          workgraph_decision_question:
+            'The scope guard found a violation. Reply "allow"',
+          workgraph_decision_gate: gate,
+        },
+      );
+      await followUpIssue(f.dir, f.id, input, stopped, id);
+      const m = f.row().metadata;
+      expect(m.workgraph_guard_allowed).toBeUndefined();
+      expect(m.workgraph_guard_allowed_by).toBeUndefined();
+      expect(m.workgraph_decision_gate).toBe("");
+      expect(m.workgraph_decision_answer).toBe(input);
+    },
+  );
+
+  it("refuses a changed guard even with an unchanged decision ID", async () => {
+    const f = fixture(
+      {},
+      {
+        workgraph_decision_pending: true,
+        workgraph_decision_id: "guard-run-2",
+        workgraph_decision_gate: "unproven-tests",
+      },
+    );
+    await expect(
+      followUpIssue(
+        f.dir,
+        f.id,
+        "allow",
+        async () => {
+          writeElsewhere(f.dir, f.id, { workgraph_decision_gate: "scope" });
+          return { warning: null };
+        },
+        "guard-run-2",
+      ),
+    ).rejects.toThrow("issue changed");
+    expect(f.row().metadata.workgraph_guard_allowed).toBeUndefined();
+    expect(wroteReady(f)).toBe(false);
+  });
+
+  it("never grants a guard exception after an unconfirmed stop", async () => {
+    const f = fixture(
+      {},
+      {
+        workgraph_decision_pending: true,
+        workgraph_decision_id: "guard-run-2",
+        workgraph_decision_gate: "unproven-tests",
+      },
+    );
+    await expect(
+      followUpIssue(
+        f.dir,
+        f.id,
+        "allow",
+        async () => ({ warning: "Still stopping" }),
+        "guard-run-2",
+      ),
+    ).rejects.toThrow("have not started");
+    expect(f.row().metadata.workgraph_guard_allowed).toBeUndefined();
+    expect(f.row().metadata.workgraph_decision_pending).toBe(true);
+    expect(f.comments().some((c) => c.includes('"allowed":false'))).toBe(true);
+    expect(wroteReady(f)).toBe(false);
+  });
+
   it("rejects ordinary approval, follow-up, and stale answers while a decision is pending", async () => {
     const f = fixture(
       {},

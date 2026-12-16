@@ -186,6 +186,18 @@ function reviewFindings(cwd: string, id: string): string {
     : note.findings;
 }
 
+// Match pi-workgraph's decision metadata. A question written by a worker
+// can sound like a guard prompt. Its text never identifies or permits a gate.
+function diffGuards(value: unknown) {
+  if (typeof value !== "string") return [];
+  const names = value.split(",").map((g) => g.trim());
+  return names.every((g) =>
+    ["unproven-tests", "weakened-tests", "scope"].includes(g),
+  )
+    ? [...new Set(names)]
+    : [];
+}
+
 export async function followUpIssue(
   cwd: string,
   id: string,
@@ -214,6 +226,17 @@ export async function followUpIssue(
       409,
       "Answer the current decision request before resuming. Refresh the issue and try again.",
     );
+  const gate = before.metadata.workgraph_decision_gate;
+  const gates = decision?.id.startsWith("guard-") ? diffGuards(gate) : [];
+  const allow = gates.length > 0 && text.toLowerCase() === "allow";
+  const decisionChanged = (issue: Issue) => {
+    const current = pendingDecision(issue);
+    return (
+      current?.id !== decision?.id ||
+      current?.question !== decision?.question ||
+      (decision && issue.metadata.workgraph_decision_gate !== gate)
+    );
+  };
   const instructionsForRun = decision
     ? `Decision requested:\n${decision.question}\n\nUser decision:\n${text}\n\nContinue the original task following this decision.`
     : text;
@@ -271,36 +294,56 @@ export async function followUpIssue(
   const halted = await haltIssue(cwd, id, cancel, () => {
     guard?.();
     const live = readIssue(cwd, id);
-    if (
-      live.updatedAt !== before.updatedAt ||
-      pendingDecision(live)?.id !== decision?.id
-    )
+    if (live.updatedAt !== before.updatedAt || decisionChanged(live))
       throw new HttpError(409, "Issue changed");
   });
-  // The message survives future follow-ups even when the current description
-  // is replaced. Writing it before Ready prevents a worker missing the request.
-  addComment(
-    cwd,
-    id,
-    `workgraph-lease ${decision ? "decision-provided" : "follow-up"} ${JSON.stringify({ instructions: text, ...(decision ? { decisionId: decision.id, question: decision.question } : {}), prUrl: pr?.url, branch })}`,
-    uiActor(),
-  );
-  if (halted.warning)
+  if (decisionChanged(halted.issue))
+    throw new HttpError(
+      409,
+      "The issue changed while stopping the worker. Refresh and try again.",
+    );
+  const recordReply = (allowed: boolean) => {
+    const event = {
+      instructions: text,
+      ...(decision
+        ? { decisionId: decision.id, question: decision.question }
+        : {}),
+      ...(gates.length ? { gates, allowed } : {}),
+      prUrl: pr?.url,
+      branch,
+    };
+    addComment(
+      cwd,
+      id,
+      `workgraph-lease ${decision ? "decision-provided" : "follow-up"} ${JSON.stringify(event)}`,
+      uiActor(),
+    );
+  };
+  if (halted.warning) {
+    recordReply(false);
     throw new HttpError(
       409,
       `${halted.warning} Your instructions were saved in Activity and have not started.`,
     );
+  }
   return atomic(cwd, () => {
     const current = readIssue(cwd, id);
     if (
       Number(current.metadata.lease_epoch) !==
         Number(halted.issue.metadata.lease_epoch) ||
-      pendingDecision(current)?.id !== decision?.id
+      decisionChanged(current)
     )
       throw new HttpError(
         409,
         "The issue changed while saving your instructions. Refresh and try again.",
       );
+    // Save the reply and the permission in the same transaction, before
+    // making work available. A stale reply cannot authorize a different gate.
+    recordReply(allow);
+    const permitted = new Set(
+      diffGuards(current.metadata.workgraph_guard_allowed),
+    );
+    if (allow) for (const guard of gates) permitted.add(guard);
     patchIssue(
       cwd,
       id,
@@ -317,6 +360,13 @@ export async function followUpIssue(
                 workgraph_decision_pending: false,
                 workgraph_decision_answer: text,
                 workgraph_decision_answered_at: new Date().toISOString(),
+                workgraph_decision_gate: "",
+                ...(allow
+                  ? {
+                      workgraph_guard_allowed: [...permitted].join(","),
+                      workgraph_guard_allowed_by: uiActor(),
+                    }
+                  : {}),
               }
             : {}),
           workgraph_followup_at: new Date().toISOString(),
