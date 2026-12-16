@@ -781,17 +781,33 @@ export class Tasks {
       !this.card(t).actions.includes("review-again")
     )
       throw new HttpError(409, "Review changed. Refresh before submitting.");
-    if (explicit && (action.url !== fresh.url || action.instructions))
+    if (explicit && action.url !== fresh.url)
       throw new HttpError(
         409,
-        "Choose the original PR. Use a follow-up to discuss earlier findings.",
+        "The selected PR differs from this review. Nothing queued.",
       );
+    // Older Inboxes sent typed replies as review-again with the commit
+    // displayed on the card. Only an explicit request for a fresh review
+    // can follow the PR to a newer head. A picker preview pins the new SHA.
+    const typed = explicit && action.instructions !== undefined;
+    if (typed) {
+      if (action.headSha !== fresh.headSha)
+        throw new HttpError(
+          409,
+          "The reviewed commit changed. Refresh the card.",
+        );
+      if (!latestReviewIntent(action.instructions))
+        throw new HttpError(
+          409,
+          "Reopen the Inbox to ask about findings or request edits. Type “review again” for a fresh review. Nothing queued.",
+        );
+    }
     const head = await latestReviewHead(
       process.env.WORKGRAPHD_STATE_DIR!,
       fresh.url,
       action.instructions,
     );
-    if (explicit && action.headSha !== head)
+    if (explicit && !typed && action.headSha !== head)
       throw new HttpError(409, "PR changed. Preview the latest commit again.");
     this.submit(action, r, undefined, head);
   }

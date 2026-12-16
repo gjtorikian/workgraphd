@@ -42,7 +42,10 @@ export async function latestReviewHead(cwd: string, url: string, text = "") {
 // Only a whole instruction asks for a new revision. "Why did you re-review?"
 // and questions about earlier findings stay bound to the reviewed revision.
 function reviewCommand(text: string) {
-  const value = text.trim().replace(/\s+/g, " ");
+  const value = text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/^ok(?:ay)?[,.!]? /i, "");
   const prefix = statedHead.exec(value)?.[1];
   const command = value
     .replace(statedHead, "")

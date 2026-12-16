@@ -23,6 +23,10 @@ const pr = (
 it("recognizes explicit new reviews, keeping all other questions on prior findings", () => {
   for (const text of [
     "review again",
+    "ok review again",
+    "OK, please review this PR again!",
+    "Okay. Can you review again?",
+    "ok re-review commit 1234abc",
     "Please re-review now.",
     "Can you review again?",
     "could you re-review it?",
@@ -36,6 +40,11 @@ it("recognizes explicit new reviews, keeping all other questions on prior findin
     expect(latestReviewIntent(text), text).toBe(true);
   for (const text of [
     "why did you review again?",
+    "okay, why did you review again?",
+    "ok do not review again",
+    "ok review again and push",
+    "okay review again if I ask",
+    "ok review again commit 1234abc and merge",
     "what about the latest commit?",
     "do not re-review",
     "0123456 is the last commit, do not re-review",

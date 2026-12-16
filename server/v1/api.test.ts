@@ -3044,6 +3044,58 @@ esac
     expect(snapshot.projects).toHaveLength(1);
   }, 20000);
 
+  it("accepts typed review requests from an older Inbox only for the original card and commit", async () => {
+    const { urls, file, setHead } = batchFixture();
+    await up(true);
+    const plan = await preview({ description: reviewUrl });
+    const first = await submit(plan.choices[0].action);
+    const id = first.body.results[0].issueId;
+    const { issue } = await waitFor(id, "delivered");
+    const legacy = {
+      kind: "review-again",
+      projectId: "tasks",
+      target: issue.target,
+      url: reviewUrl,
+      headSha: issue.pullRequest.headSha,
+      instructions: "ok review again",
+    };
+    setHead(17, "c");
+    for (const change of [
+      { url: urls[1] },
+      { headSha: "c".repeat(40) },
+      { instructions: "ok re-review commit bbbbbbb" },
+      { instructions: "ok review again and push" },
+      { instructions: "Why did you review again?" },
+    ]) {
+      expect((await submit({ ...legacy, ...change })).status).toBe(409);
+    }
+    const key = randomUUID();
+    const result = await submit(legacy, key);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body.summary).toContain("cccccccc");
+    expect(await submit(legacy, key)).toEqual(result);
+    expect((await submit(legacy)).status).toBe(409);
+    const reviewed = await waitFor(id, "delivered");
+    expect(reviewed.executions).toHaveLength(2);
+    expect(reviewed.issue.pullRequest.headSha).toBe("c".repeat(40));
+    expect(fs.readFileSync(file("input17"), "utf8")).not.toContain(
+      "Private report 17",
+    );
+
+    // The current Inbox sends the same text as a follow-up.
+    setHead(17, "d");
+    const modern = await submit({
+      kind: "follow-up",
+      target: reviewed.issue.target,
+      instructions: legacy.instructions,
+    });
+    expect(modern.body.summary).toContain("dddddddd");
+    const last = await waitFor(id, "delivered");
+    expect(last.executions).toHaveLength(3);
+    expect(last.issue.pullRequest.headSha).toBe("d".repeat(40));
+    expect(fs.existsSync(file("unexpected-write"))).toBe(false);
+  }, 15000);
+
   it("rechecks queued heads, keeps prior findings pinned for questions, and isolates a fresh attempt", async () => {
     const { urls, file, description, setHead } = batchFixture();
     fs.writeFileSync(file("hold17"), "");
