@@ -10,6 +10,7 @@ import { issueTitle } from "../../shared/title.ts";
 import { nextStep } from "../../shared/attention.ts";
 import { pendingDecision } from "../../shared/decision.ts";
 import { checkStamp } from "../../shared/check.ts";
+import type { WorkgraphPhase } from "../../shared/types.ts";
 import { HttpError } from "../httpError.ts";
 import { createStarted } from "../workgraph.ts";
 import { findDatabase, initWorkspace, showIssue } from "../store.ts";
@@ -125,6 +126,7 @@ interface Job {
   prerequisites: { id: string; result?: string }[];
   local?: LocalResult;
   created: (local: LocalResult) => void;
+  onPhase: (phase: WorkgraphPhase | null) => void;
   signal: AbortSignal;
   registry: Registry;
   journal: Journal;
@@ -225,6 +227,7 @@ export async function runPrivate(job: Job) {
     for (;;) {
       signal.throwIfAborted();
       const issue = privateIssue(id, issueId);
+      job.onPhase(issue.phase);
       const m = issue.metadata;
       if (typeof m.workgraph_workspace_path === "string")
         local.workspace = m.workgraph_workspace_path;

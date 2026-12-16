@@ -440,6 +440,16 @@ export class Journal {
           leaseEpoch: key.leaseEpoch ?? old?.leaseEpoch,
           thinkingLevel: key.thinkingLevel ?? old?.thinkingLevel,
         };
+        // Only count inserted events, never replayed or duplicate records.
+        if (e.kind === "tool-start" && !row?.settled) {
+          trace.toolCalls = (old?.toolCalls ?? 0) + 1;
+          if (
+            e.tool &&
+            !this.metadataOnly.has(p) &&
+            (!old || e.at >= old.lastActivityAt)
+          )
+            trace.lastTool = clean(e.tool, 80);
+        }
         if (!old || (e.at >= old.lastActivityAt && !row?.settled))
           Object.assign(trace, {
             state: state || old?.state || "unknown",

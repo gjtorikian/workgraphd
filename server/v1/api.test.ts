@@ -1,5 +1,12 @@
 import { it, expect, beforeEach, afterEach, describe, vi } from "vitest";
-import { scratch, seed, sql, stored, type Scratch } from "../testStore.ts";
+import {
+  scratch,
+  seed,
+  sql,
+  stored,
+  writeTestCapacity,
+  type Scratch,
+} from "../testStore.ts";
 import { retained } from "../fixtures/retained.ts";
 import { Journal, hash } from "./journal.ts";
 import { Observer, eventsOf } from "./observer.ts";
@@ -30,6 +37,7 @@ import { coerceFile } from "../registry.ts";
 import { fileURLToPath } from "node:url";
 
 let tmp: Scratch,
+  capacityPreload: string,
   dir: string,
   id: string,
   old: string,
@@ -43,7 +51,7 @@ function start(active = false, env: NodeJS.ProcessEnv = {}) {
     process.execPath,
     [
       "--import",
-      path.join(tmp.root, "test-capacity.mjs"),
+      capacityPreload,
       cli,
       "serve",
       active ? "--active" : "--observer",
@@ -107,21 +115,7 @@ function check(schema: string, body: unknown) {
 beforeEach(async () => {
   tmp = scratch();
   dir = tmp.repo("demo");
-  // Integration runs should not depend on CPU use by other Vitest workers.
-  // A file switch exercises both pressure and recovery in the real queue.
-  fs.writeFileSync(
-    path.join(tmp.root, "test-capacity.mjs"),
-    `
-    import os from "node:os";
-    import fs from "node:fs";
-    let tick=0;
-    os.cpus=()=>[{times:{user:++tick,idle:tick*9,sys:0,nice:0,irq:0}}];
-    os.availableParallelism=()=>14;
-    os.totalmem=()=>1000;
-    process.constrainedMemory=()=>0;
-    process.availableMemory=()=>fs.existsSync(${JSON.stringify(path.join(tmp.root, "busy"))})?150:350;
-  `,
-  );
+  capacityPreload = writeTestCapacity(tmp.root);
   const listener = createServer();
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");
@@ -305,6 +299,63 @@ describe("implementation reports", () => {
       file,
     };
   }
+  it("shows the active reviewer instead of the author or a reviewer on another lease", async () => {
+    const issueId = seed(dir, {
+      status: "in_progress",
+      metadata: {
+        workgraph_lifecycle_version: 1,
+        workgraph_phase: "reviewing",
+        workgraph_active_execution_id: "author",
+        workgraph_workflow_run_id: "current-run",
+        lease_holder: "run/current",
+        lease_epoch: 3,
+        lease_expires_at: "2099-01-01T00:00:00Z",
+      },
+    });
+    const state = path.join(tmp.root, "state");
+    fs.mkdirSync(state, { recursive: true });
+    const j = new Journal(path.join(state, "state.db"), () => {});
+    const key = {
+      projectId: "demo",
+      issueId,
+      runId: "current-run",
+      leaseEpoch: 3,
+      executionId: "author",
+      role: "implementer",
+    };
+    const event = {
+      kind: "message",
+      summary: "done",
+      at: new Date().toISOString(),
+    };
+    j.append(key, event, "succeeded");
+    const reviewer = { ...key, executionId: "review", role: "reviewer" };
+    j.append(reviewer, { ...event, summary: "Checking the change" }, "working");
+    const late = { ...event, at: new Date(Date.now() + 1000).toISOString() };
+    j.append(
+      { ...reviewer, executionId: "other-lease", leaseEpoch: 2 },
+      late,
+      "succeeded",
+    );
+    j.append(
+      { ...reviewer, executionId: "other-run", runId: "other" },
+      late,
+      "succeeded",
+    );
+    j.close();
+    await up();
+    const route = "/projects/demo/issues/" + issueId;
+    const detail = await get(route);
+    expect(detail.issue.current).toMatchObject({
+      role: "reviewer",
+      executionId: "review",
+    });
+    expect(
+      (await get("/work")).issues.find(
+        (item: any) => item.target.issueId === issueId,
+      ).current,
+    ).toEqual(detail.issue.current);
+  });
   it("loads the saved public answer only in detail and ties it to the exact attempt", async () => {
     const { route, event, record, text, file } = report();
     record({ ...event, workflowRunId: "older", artifacts: [] });
@@ -2384,6 +2435,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     const id = accepted.body.results[0].issueId;
     const q = await waitFor(id, "decision");
     expect(q.result).toBe("Which version?");
+    expect(q.executions[0]).toMatchObject({ lastTool: "read", toolCalls: 1 });
     const snapshot = await get("/work");
     check("Snapshot", snapshot);
     expect(snapshot.projects.map((p: any) => p.projectId)).toEqual(["demo"]);
@@ -2626,6 +2678,167 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     expect(failed.issue.actions).toContain("resume");
   });
   const reviewUrl = "https://github.com/example/platform/pull/17";
+  it("runs independent directories and inspections but serializes overlapping writes", async () => {
+    mockPi();
+    await up(true);
+    const dirs = [
+      tmp.repo("folder"),
+      tmp.repo("folder-b"),
+      tmp.repo("folder/nested"),
+    ];
+    for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
+    const start = async (path: string, readOnly = false) => {
+      const plan = await preview({
+        description: "wait",
+        paths: [path],
+        readOnly,
+      });
+      const result = await submit(plan.choices[0].action);
+      return result.body.results[0].issueId;
+    };
+    const first = await start(dirs[0]!);
+    await waitFor(first, "working");
+    const second = await start(dirs[0]!);
+    expect((await waitFor(second, "queued")).issue.task.queueReason).toContain(
+      "editing this directory",
+    );
+    const nested = await start(dirs[2]!);
+    expect((await waitFor(nested, "queued")).issue.task.queueLimit).toBe(1);
+    const read = await start(dirs[0]!, true);
+    await waitFor(read, "working");
+    const other = await start(dirs[1]!);
+    await waitFor(other, "working");
+    expect((await waitFor(second, "queued")).issue.task.runningTasks).toEqual([
+      first,
+    ]);
+    expect((await waitFor(nested, "queued")).issue.task.runningTasks).toEqual([
+      first,
+    ]);
+  });
+  async function heldWorkflows() {
+    const { checkout } = namedReviewFixture();
+    const binary = execFileSync("sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).trim();
+    const gate = path.join(tmp.root, "hold-clones");
+    fs.writeFileSync(gate, "");
+    fs.writeFileSync(
+      path.join(tmp.root, "git"),
+      `#!/bin/sh
+case " $* " in
+  *" clone --local "*) while test -e "${gate}"; do sleep 0.05; done ;;
+esac
+exec "${binary}" "$@"
+`,
+      { mode: 0o700 },
+    );
+    await up(true);
+    const start = async (description: string, state = "working") => {
+      const plan = await preview({ description, paths: [checkout] });
+      expect(plan.choices[0].action.mode).toEqual("workflow");
+      const result = await submit(plan.choices[0].action);
+      const id = result.body.results[0].issueId;
+      return (await waitFor(id, state)).issue.target;
+    };
+    const first = await start("Address the first finding");
+    const second = await start("Fix another PR");
+    expect((await get("/work")).taskCapacity.running).toBe(2);
+    return { checkout, gate, first, second, start };
+  }
+  it("allows two isolated workflows from one repository and stops just the selected one", async () => {
+    const { checkout, gate, first, second } = await heldWorkflows();
+    expect((await submit({ kind: "halt", target: first })).status).toBe(200);
+    await waitFor(first.issueId, "halted");
+    await waitFor(second.issueId, "working");
+    fs.unlinkSync(gate);
+    const detail = await waitFor(second.issueId, "decision");
+    expect(detail.workspace).toContain(second.issueId);
+    expect(detail.workspace).not.toBe(checkout);
+    expect((await waitFor(first.issueId, "halted")).issue.task.state).toBe(
+      "halted",
+    );
+    expect(fs.existsSync(path.join(checkout, ".workgraph"))).toBe(false);
+  });
+  it("reports the private coordinator phase before the next child emits events", async () => {
+    const repo = tmp.repo("phases");
+    const git = committed(repo);
+    fs.writeFileSync(path.join(repo, "Makefile"), "test:\n\ttrue\n");
+    git("add", "Makefile");
+    git("commit", "-qm", "Local check");
+    fs.writeFileSync(
+      path.join(tmp.piHome, "settings.json"),
+      JSON.stringify({ packages: ["npm:pi-workgraph"] }),
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+case " $* " in
+ *" --mode rpc "*) exec cat >/dev/null ;;
+ *) exit 1 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    await up(true);
+    const plan = await preview({ description: "Edit docs", paths: [repo] });
+    const result = await submit(plan.choices[0].action);
+    const id = result.body.results[0].issueId;
+    const root = path.join(tmp.root, "state", "tasks", id, "checkout");
+    await vi.waitFor(
+      async () => {
+        const card = (await get("/projects/tasks/issues/" + id)).issue;
+        expect(card.task.state).toBe("working");
+        expect(card.phase).toBeTruthy();
+      },
+      { timeout: 5000 },
+    );
+    for (const phase of ["reviewing", "revising", "verifying"]) {
+      sql(
+        root,
+        `UPDATE issues SET status='in_progress', metadata=json_set(metadata,'$.workgraph_phase','${phase}')`,
+      );
+      await vi.waitFor(
+        async () => {
+          const snapshot = await get("/work");
+          const card = snapshot.issues.find(
+            (i: any) => i.target.issueId === id,
+          );
+          expect(card).toMatchObject({
+            phase,
+            displayState: phase === "revising" ? "working" : "reviewing",
+            task: { state: "working" },
+            actions: ["halt"],
+          });
+        },
+        { timeout: 2500 },
+      );
+    }
+    const { issue } = await waitFor(id, "working");
+    expect(issue.phase).toBe("verifying");
+    expect((await submit({ kind: "halt", target: issue.target })).status).toBe(
+      200,
+    );
+    expect((await waitFor(id, "halted")).issue.phase).toBeNull();
+  });
+  it("drains all live workflows on restart and runs the saved queue exactly once", async () => {
+    const { gate, first, second, start } = await heldWorkflows();
+    const busy = path.join(tmp.root, "busy");
+    fs.writeFileSync(busy, "");
+    await wait(550);
+    const waiting = await start("Edit a third PR", "queued");
+    await stop();
+    fs.unlinkSync(gate);
+    fs.unlinkSync(busy);
+    await up(true);
+    for (const { issueId } of [first, second]) {
+      const stopped = await waitFor(issueId, "interrupted");
+      expect(stopped.issue.actions).toContain("resume");
+    }
+    const queued = await waitFor(waiting.issueId, "decision");
+    expect(queued.executions).toHaveLength(1);
+    expect(queued.workspace).toContain(waiting.issueId);
+    expect((await get("/work")).taskCapacity.running).toBe(0);
+  });
   it("gives scratch tasks their own limit, serves the oldest pending request and releases capacity after halt", async () => {
     mockPi();
     await up(true, { WORKGRAPHD_SCRATCH_CONCURRENCY: "2" });

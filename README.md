@@ -72,9 +72,11 @@ The parent timestamp and channel identify the thread within each project. Existi
 
 ### Queue capacity
 
-`GET /api/v1/work` reports `taskCapacity`. Host tasks share a ceiling of 80% of available logical CPUs, rounded down with a minimum of one worker. Private reviews and independent scratch tasks can run concurrently. Named workspace work is serialized. Set `WORKGRAPHD_REVIEW_CONCURRENCY` or `WORKGRAPHD_SCRATCH_CONCURRENCY` to a positive integer to lower that group’s limit.
+`GET /api/v1/work` reports `taskCapacity`. Host tasks share a ceiling of 80% of available logical CPUs, rounded down with a minimum of one worker. Read-only inspections and private reviews share the review limit. Independent scratch tasks and isolated Git workflows can run at the same time, even if multiple PRs share a source. Each workflow has its own coordinator, checkout and cancellation signal. Direct writes to the same directory or an ancestor or descendant must take turns. Set `WORKGRAPHD_REVIEW_CONCURRENCY` or `WORKGRAPHD_SCRATCH_CONCURRENCY` to a positive integer to lower that group’s limit.
 
 The scheduler staggers starts and checks CPU and memory use across the machine. At 80% use of either resource it holds new starts until each pressured resource falls to 70%. Existing processes keep running. Project coordinators have their own limits and contribute to the measured host load. Inspect `task.queuePosition`, `task.waitingFor`, `task.queueReason` and `task.runningTasks` for the reason a particular card is waiting.
+
+For a running private workflow, `phase` comes from the coordinator. Use `displayState` to group work. Review and verification both report `reviewing`, and revisions report `working`. The most recent worker in `current` may have already finished while the next step starts. Wait for `task.state` to reach `verified` before treating a change as ready.
 
 ### Review context and standalone tasks
 

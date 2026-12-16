@@ -21,6 +21,26 @@ import {
   type StoreIssue,
 } from "./store.ts";
 
+/** Preload only in a disposable daemon. Real host pressure must not stall
+ * a simulated review. Place a busy file in the sandbox to test recovery. */
+export function writeTestCapacity(root: string): string {
+  const preload = path.join(root, "test-capacity.mjs");
+  fs.writeFileSync(
+    preload,
+    `
+    import os from "node:os";
+    import fs from "node:fs";
+    let tick=0;
+    os.cpus=()=>[{times:{user:++tick,idle:tick*9,sys:0,nice:0,irq:0}}];
+    os.availableParallelism=()=>14;
+    os.totalmem=()=>1000;
+    process.constrainedMemory=()=>0;
+    process.availableMemory=()=>fs.existsSync(${JSON.stringify(path.join(root, "busy"))})?150:350;
+  `,
+  );
+  return preload;
+}
+
 export interface Scratch {
   /** The temp root; removed by `cleanup`. */
   root: string;

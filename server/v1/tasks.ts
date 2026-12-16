@@ -22,6 +22,7 @@ import { piEnv } from "../piEnv.ts";
 import type { Registry } from "../registry.ts";
 import { closeLocalWorkspace, listComments } from "../store.ts";
 import { cleanCheck } from "../../shared/check.ts";
+import type { WorkgraphPhase } from "../../shared/types.ts";
 import type { Triage } from "../triage.ts";
 import {
   privateRoot,
@@ -164,10 +165,20 @@ function terminate(child: ChildProcess) {
 }
 
 function pool(t: Task) {
-  if (t.review) return "review";
+  // Workflows clone the source into a privateRoot keyed by task ID.
+  // Multiple PRs can share a source without sharing a writable tree.
+  if (t.plan.mode === "workflow") return "workflow";
+  if (t.review || (t.plan.mode === "inspect" && t.plan.paths.length))
+    return "review";
   // Both tool-free and writable scratch tasks have a private directory.
-  if (!t.plan.paths.length && t.plan.mode !== "workflow") return "scratch";
+  if (!t.plan.paths.length) return "scratch";
   return "workspace";
+}
+// Only direct writes in canonical, overlapping directories conflict.
+function overlap(left: string[], right: string[]) {
+  const within = (parent: string, child: string) =>
+    parent === child || child.startsWith(path.join(parent, path.sep));
+  return left.some((a) => right.some((b) => within(a, b) || within(b, a)));
 }
 type Pool = ReturnType<typeof pool>;
 function limits(maximum: number): Record<Pool, number> {
@@ -176,27 +187,34 @@ function limits(maximum: number): Record<Pool, number> {
   return {
     review: lower(process.env.WORKGRAPHD_REVIEW_CONCURRENCY),
     scratch: lower(process.env.WORKGRAPHD_SCRATCH_CONCURRENCY),
-    workspace: 1,
+    workspace: maximum,
+    workflow: maximum,
   };
 }
 
 // One durable queue on the host. Task rows and trace events live in the
 // daemon journal, never in a repo registry or in a project's issue store.
 export class Tasks {
-  // Read-only reviews and separate scratch directories have their own limits.
-  // Serialize ordinary work in named workspaces, including local workflows.
   private readonly live = new Map<
     string,
-    { child: ChildProcess; pool: Pool }
+    { child: ChildProcess; pool: Pool; paths: string[] }
   >();
   private readonly fetching = new Map<string, string>();
+  private readonly workflows = new Map<
+    string,
+    {
+      controller: AbortController;
+      done: Promise<void>;
+      phase?: WorkgraphPhase | null;
+    }
+  >();
   private readonly budget = new TaskCapacity();
   private readonly limits = limits(this.budget.maximum);
   private retry?: NodeJS.Timeout;
   capacity() {
     return {
       ...this.budget.observe(),
-      running: this.live.size + this.fetching.size + Number(!!this.workflow),
+      running: this.live.size + this.fetching.size + this.workflows.size,
     };
   }
   private retryAfter(ms: number) {
@@ -207,11 +225,6 @@ export class Tasks {
     }, ms);
     this.retry.unref();
   }
-  private workflow?: {
-    id: string;
-    controller: AbortController;
-    done: Promise<void>;
-  };
   private stopped = true;
   constructor(
     private j: Journal,
@@ -239,8 +252,7 @@ export class Tasks {
     this.stopped = true;
     clearTimeout(this.retry);
     this.retry = undefined;
-    if (this.workflow) {
-      const { id, controller } = this.workflow;
+    for (const [id, { controller }] of this.workflows) {
       controller.abort();
       const task = this.get(id);
       if (task.state === "working")
@@ -260,7 +272,7 @@ export class Tasks {
         "Host stopped. Inspect the last attempt before retrying.",
       );
     }
-    return this.workflow?.done;
+    return Promise.allSettled([...this.workflows.values()].map((w) => w.done));
   }
   private all(all = false): Task[] {
     return this.j.db
@@ -305,6 +317,7 @@ export class Tasks {
     let position = 0;
     const positions: Record<Pool, number> = {
       workspace: 0,
+      workflow: 0,
       review: 0,
       scratch: 0,
     };
@@ -318,10 +331,16 @@ export class Tasks {
         .filter((d) => !complete(d))
         .map((d) => d.review?.url ?? d.id);
       const group = pool(t);
-      const same = active.filter((a) => pool(a) === group);
+      const same = active.filter(
+        (a) =>
+          pool(a) === group &&
+          (group !== "workspace" || overlap(a.plan.paths, t.plan.paths)),
+      );
+      const conflict = group === "workspace" && same.length > 0;
       const dedicated =
-        same.length >= this.limits[group] &&
-        this.limits[group] < capacity.maximum;
+        conflict ||
+        (same.length >= this.limits[group] &&
+          this.limits[group] < capacity.maximum);
       const runningTasks = (dedicated ? same : active).map(
         (a) => a.review?.url ?? a.id,
       );
@@ -333,8 +352,8 @@ export class Tasks {
           " use to fall to " +
           capacity.resumePercent +
           "%"
-        : dedicated && group === "workspace"
-          ? "Waiting for the workspace worker"
+        : conflict
+          ? "Another task is editing this directory"
           : dedicated || capacity.running >= capacity.maximum
             ? "All available workers are busy"
             : undefined;
@@ -345,7 +364,11 @@ export class Tasks {
           : {
               queuePosition: dedicated ? ++positions[group] : ++position,
               runningTasks,
-              queueLimit: dedicated ? this.limits[group] : capacity.maximum,
+              queueLimit: conflict
+                ? 1
+                : dedicated
+                  ? this.limits[group]
+                  : capacity.maximum,
               queueReason: reason,
             },
       );
@@ -372,6 +395,10 @@ export class Tasks {
     const run = latest(t);
     const verified = t.state === "verified";
     const moved = movedReview(t);
+    // A child can finish well before the next child reports its first
+    // event. Use the coordinator's last observation for that entire gap.
+    const phase =
+      t.state === "working" ? this.workflows.get(t.id)?.phase : undefined;
     const actions = done
       ? ["follow-up"]
       : active
@@ -422,16 +449,18 @@ export class Tasks {
         ? null
         : t.state === "failed" || t.state === "interrupted"
           ? "escalated"
-          : null,
+          : (phase ?? null),
       displayState: done
         ? "done"
         : t.state === "queued" && !fetching
           ? "ready"
-          : active
-            ? "working"
-            : complete(t)
-              ? "ready"
-              : "escalated",
+          : phase === "reviewing" || phase === "verifying"
+            ? "reviewing"
+            : active
+              ? "working"
+              : complete(t)
+                ? "ready"
+                : "escalated",
       actions,
       attention,
       pullRequest,
@@ -476,7 +505,7 @@ export class Tasks {
     const t = this.get(id);
     if (
       t.state !== "delivered" ||
-      this.workflow?.id === id ||
+      this.workflows.has(id) ||
       !t.local?.published ||
       !t.plan.paths[0]
     )
@@ -804,7 +833,7 @@ export class Tasks {
       )
         throw new HttpError(409, "Task changed. Refresh before submitting.");
       if (action.kind === "halt") {
-        if (this.workflow?.id === t.id) this.workflow.controller.abort();
+        this.workflows.get(t.id)?.controller.abort();
         this.fetching.delete(t.id);
         const active = this.live.get(t.id);
         if (active) {
@@ -910,12 +939,13 @@ export class Tasks {
       this.budget.maximum -
       this.live.size -
       this.fetching.size -
-      Number(!!this.workflow);
+      this.workflows.size;
     available.review -= this.fetching.size;
-    if (this.workflow) available.workspace--;
+    available.workflow -= this.workflows.size;
     for (const worker of this.live.values()) available[worker.pool]--;
     for (const t of queueOrder(this.all())) {
-      if (this.fetching.has(t.id)) continue;
+      // A fast resume must wait until the previous coordinator stopped.
+      if (this.fetching.has(t.id) || this.workflows.has(t.id)) continue;
       const deps = (t.plan.after ?? []).map((id) => this.get(id));
       if (deps.some((d) => d.closed && !complete(d))) {
         this.finish(t, "failed", "A prerequisite closed without a result.");
@@ -925,6 +955,13 @@ export class Tasks {
       const group = pool(t);
       if (remaining <= 0) break;
       if (available[group] <= 0) continue;
+      if (
+        group === "workspace" &&
+        [...this.live.values()].some(
+          (a) => a.pool === "workspace" && overlap(a.paths, t.plan.paths),
+        )
+      )
+        continue;
       const delay = this.budget.delay();
       if (delay > 0) {
         this.retryAfter(delay);
@@ -940,11 +977,10 @@ export class Tasks {
           void this.fetchReview(t);
         } else if (t.plan.mode === "workflow") {
           const controller = new AbortController();
-          this.workflow = {
-            id: t.id,
+          this.workflows.set(t.id, {
             controller,
             done: this.runWorkflow(t, deps, controller.signal),
-          };
+          });
         } else {
           this.run(t, deps);
         }
@@ -987,6 +1023,11 @@ export class Tasks {
         registry: this.registry,
         triage: this.triage,
         signal,
+        onPhase: (phase) => {
+          const live = this.workflows.get(t.id);
+          if (live?.controller.signal === signal && !signal.aborted)
+            live.phase = phase;
+        },
         created: (local) => {
           if (!current()) throw new HttpError(409, "Task stopped.");
           t.local = local;
@@ -1009,7 +1050,7 @@ export class Tasks {
         );
     } finally {
       closeLocalWorkspace(privateRoot(t.id));
-      this.workflow = undefined;
+      this.workflows.delete(t.id);
       if (!this.stopped) setImmediate(() => this.pump());
     }
   }
@@ -1173,7 +1214,7 @@ export class Tasks {
         stdio: ["pipe", "pipe", "ignore"],
       },
     );
-    this.live.set(t.id, { child, pool: pool(t) });
+    this.live.set(t.id, { child, pool: pool(t), paths: t.plan.paths });
     let output = "",
       buffer = "",
       failure = "";

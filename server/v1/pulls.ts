@@ -36,7 +36,8 @@ export function pullSummary(pr: ReturnType<typeof linkedPull> | undefined) {
   if (pr.checks && pr.checks !== "none")
     facts.push(
       pr.checks === "failing" && pr.checksFailed
-        ? pr.checksFailed + " failing checks"
+        ? pr.checksFailed +
+            (pr.checksFailed === 1 ? " failing check" : " failing checks")
         : "checks " + pr.checks,
     );
   return facts.length ? "GitHub · " + facts.join(" · ") : "Open on GitHub.";

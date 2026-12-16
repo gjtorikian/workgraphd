@@ -368,18 +368,32 @@ export class View {
       : undefined;
     const worker = executionForIssue(run, i);
     const activeId = m.workgraph_active_execution_id;
-    const currentId = reviewInFlight(i)
+    // During independent review the persisted active id still belongs
+    // to the author. Only show the reviewer for this run and lease.
+    const prReview = reviewInFlight(i);
+    const judging = !prReview && phase === "reviewing";
+    const currentId = prReview
       ? m.workgraphd_review_attempt
-      : activeId || worker?.executionId;
-    let current = currentId
-      ? this.journal
-          .executions(p, id)
-          .find(
-            (e) =>
-              e.executionId === currentId &&
-              (reviewInFlight(i) || e.runId === m.workgraph_workflow_run_id),
-          )
-      : undefined;
+      : judging
+        ? worker?.executionId
+        : activeId || worker?.executionId;
+    let current =
+      currentId || (judging && m.workgraph_workflow_run_id)
+        ? this.journal.executions(p, id).find((e) => {
+            if (prReview) return e.executionId === currentId;
+            if (e.runId !== m.workgraph_workflow_run_id) return false;
+            if (!judging) return e.executionId === currentId;
+            if (e.role !== "reviewer") return false;
+            if (
+              m.lease_epoch &&
+              e.leaseEpoch &&
+              Number(m.lease_epoch) !== e.leaseEpoch
+            )
+              return false;
+            if (currentId) return e.executionId === currentId;
+            return !m.lease_epoch || !!e.leaseEpoch;
+          })
+        : undefined;
     if (
       worker &&
       current &&

@@ -269,5 +269,15 @@ describe("reports", () => {
     expect(pullSummary(pr)).toMatch(
       /new commits.*conflicts.*changes requested/,
     );
+    for (const [checksFailed, text] of [
+      [1, "1 failing check"],
+      [2, "2 failing checks"],
+    ] as const) {
+      expect(
+        pullSummary({ ...pr, checks: "failing", checksFailed })
+          ?.split(" · ")
+          .at(-1),
+      ).toBe(text);
+    }
   });
 });
