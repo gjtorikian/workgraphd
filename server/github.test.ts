@@ -4,6 +4,7 @@ import {
   createPullRequestPoller,
   describeGithubUrl,
   fetchGithubUrlItems,
+  inspectChecks,
   fetchPullRequestCommits,
   GhError,
   mergeGithubPullRequest,
@@ -708,5 +709,129 @@ describe("fetchPullRequestCommits", () => {
       fetchPullRequestCommits("/repo", "https://github.com/acme/site/issues/7"),
     ).rejects.toThrow(/Invalid GitHub PR URL/);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("inspection evidence", () => {
+  const url = "https://github.com/example/lib/pull/15";
+  const head = "b".repeat(40);
+  const jobLink = "https://github.com/example/lib/actions/runs/14/job/";
+  const check = (id: number) => ({
+    __typename: "CheckRun",
+    name: "test " + id,
+    status: "COMPLETED",
+    conclusion: "FAILURE",
+    detailsUrl: jobLink + id,
+  });
+  const job = {
+    run_id: 14,
+    head_sha: head,
+    steps: [{ name: "Unit tests", conclusion: "failure" }],
+    status: "completed",
+    conclusion: "failure",
+  };
+  it("keeps external status names, reads only matching GitHub jobs and bounds redacted excerpts", async () => {
+    const calls: string[][] = [];
+    restoreGh = setGhRunner(async (_, args) => {
+      calls.push(args);
+      if (args[0] === "pr")
+        return JSON.stringify({
+          url,
+          headRefOid: head,
+          statusCheckRollup: [
+            { ...check(1), conclusion: "SUCCESS" },
+            check(2),
+            check(3),
+            { ...check(5), detailsUrl: "https://notgithub.example/log" },
+            {
+              ...check(6),
+              detailsUrl: jobLink.replace("/lib/", "/other/") + "6",
+            },
+            {
+              __typename: "StatusContext",
+              context: "summary",
+              state: "FAILURE",
+              targetUrl: jobLink + "7",
+            },
+            check(8),
+            check(9),
+          ],
+        });
+      if (args[0] === "api") {
+        const id = Number(args[1]!.split("/").pop());
+        return JSON.stringify({
+          ...job,
+          id,
+          head_sha: id === 3 ? "c".repeat(40) : head,
+        });
+      }
+      if (args.includes("8")) throw Error("expired");
+      return [
+        "unrelated content about failover",
+        "skip",
+        "skip",
+        "test\tUnit tests\t2026-01-01T11:23:15.000Z There was 1 failure:",
+        "Failed asserting that false is true.",
+        "ExpectedTest.php:10",
+        "token=supersecret",
+        "x".repeat(20_000),
+        "extra\n".repeat(30),
+        "private tail",
+      ].join("\n");
+    });
+    const result = await inspectChecks("/tmp", url);
+    expect(result).toMatchObject({
+      url,
+      head,
+      checksFailed: 7,
+      checksTotal: 8,
+    });
+    expect(calls.filter((c) => c[0] === "run")).toEqual(
+      ["2", "8"].map((id) => [
+        "run",
+        "view",
+        "--repo",
+        "example/lib",
+        "--job",
+        id,
+        "--log-failed",
+      ]),
+    );
+    expect(calls.filter((c) => c[0] === "api")).toHaveLength(3);
+    const report = JSON.stringify(result);
+    expect(report).toContain("ExpectedTest.php:10");
+    expect(report).toContain("[redacted]");
+    expect(report).not.toMatch(
+      /supersecret|private tail|unrelated content|notgithub|2026-01-01/,
+    );
+    expect(result.failures[0]).toMatchObject({
+      name: "test 2",
+      step: "Unit tests",
+      url: jobLink + "2",
+    });
+    expect(result.failures[1]).toEqual({ name: "test 3", result: "FAILURE" });
+    expect(result.failures[5]).toMatchObject({
+      name: "test 8",
+      step: "Unit tests",
+    });
+    expect(result.failures[5]).not.toHaveProperty(
+      "excerpt",
+      expect.any(String),
+    );
+  });
+  it("rejects another target before any log fetch", async () => {
+    const calls: string[][] = [];
+    restoreGh = setGhRunner(async (_, args) => {
+      calls.push(args);
+      return JSON.stringify({
+        url: url + "1",
+        headRefOid: head,
+        statusCheckRollup: [check(1)],
+      });
+    });
+    await expect(inspectChecks("/tmp", url)).rejects.toThrow(
+      "Invalid PR checks",
+    );
+    expect(calls).toHaveLength(1);
   });
 });

@@ -2678,6 +2678,139 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     expect(failed.issue.actions).toContain("resume");
   });
   const reviewUrl = "https://github.com/example/platform/pull/17";
+  it("matches an explicit PR by registered GitHub origin, not its directory name", async () => {
+    const root = tmp.repo("a-different-name");
+    const git = committed(root);
+    git("remote", "add", "origin", "git@github.com:Example/Platform.git");
+    const other = tmp.repo("platform");
+    committed(other)(
+      "remote",
+      "add",
+      "origin",
+      "git@github.com:elsewhere/platform.git",
+    );
+    // The fake extractor suggests an unrelated checkout if invoked.
+    mockPi();
+    await up(true);
+    for (const path of [root, other])
+      expect((await submit({ kind: "project-add", path })).status).toBe(200);
+    const description = "why is " + reviewUrl + " failing?";
+    const plan = await preview({ description });
+    expect(plan.choices).toHaveLength(1);
+    expect(plan.choices[0].action).toMatchObject({
+      kind: "run",
+      description,
+      mode: "inspect",
+      paths: [root],
+    });
+    expect(
+      (await preview({ description, paths: [other] })).choices[0].action.paths,
+    ).toEqual([other]);
+    expect(
+      (await preview({ description, scratch: true })).choices[0].action.paths,
+    ).toEqual([]);
+    const edit = await preview({ description: "Get " + reviewUrl + " green" });
+    expect(edit.choices[0].action).toMatchObject({
+      mode: "workflow",
+      paths: [root],
+    });
+    // Multiple distinct clones require an explicit choice.
+    const second = tmp.repo("second");
+    committed(second)(
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/example/platform.git",
+    );
+    expect((await submit({ kind: "project-add", path: second })).status).toBe(
+      200,
+    );
+    const options = await preview({ description });
+    expect(
+      options.choices.map((c: { location: string }) => c.location).sort(),
+    ).toEqual([root, second].sort());
+    git("remote", "set-url", "origin", "git@github.com:other/platform.git");
+    expect(JSON.stringify(await preview({ description }))).toContain(
+      "Registered repository changed",
+    );
+  });
+  it("fetches GitHub evidence only after start, respects halt, and keeps inspection tools read-only", async () => {
+    const root = tmp.repo("local-folder");
+    committed(root)(
+      "remote",
+      "add",
+      "origin",
+      "git@github.com:example/platform.git",
+    );
+    const calls = path.join(tmp.root, "calls");
+    const launched = path.join(tmp.root, "launched");
+    const paused = path.join(tmp.root, "paused");
+    const head = "c".repeat(40);
+    const info = {
+      url: reviewUrl,
+      headRefOid: head,
+      statusCheckRollup: [
+        {
+          __typename: "CheckRun",
+          status: "COMPLETED",
+          name: "build",
+          conclusion: "FAILURE",
+          detailsUrl:
+            "https://github.com/example/platform/actions/runs/2/job/3",
+        },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/bin/sh
+case "$1 $2" in
+  "pr view") test "$3" = '${reviewUrl}' || exit 1
+    echo "$*" >> '${calls}'
+    while test -f '${paused}'; do sleep 0.05; done
+    echo '${JSON.stringify(info)}' ;;
+  "api repos/example/platform/actions/jobs/3")
+    echo '{"id":3,"run_id":2,"head_sha":"${head}","status":"completed","conclusion":"failure"}' ;;
+  "run view") echo 'Error: a type mismatch in types.ts' ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+set -e
+echo invoked >> '${launched}'
+echo " $* " | grep -q -- ' --tools read,grep,find,ls '
+input=$(cat)
+echo "$input" | grep -q '"githubChecks":'
+echo "$input" | grep -q 'a type mismatch in types.ts'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Diagnosed privately"}]}}'
+`,
+      { mode: 0o755 },
+    );
+    await up(true);
+    const description = "why is " + reviewUrl + " failing? dir is at " + root;
+    const p = await preview({ description, paths: [root] });
+    expect(p.choices[0].label).toContain("GitHub checks");
+    expect(fs.existsSync(launched)).toBe(false);
+    expect(fs.existsSync(calls)).toBe(false);
+    fs.writeFileSync(paused, "");
+    const start = async () =>
+      (await submit(p.choices[0].action)).body.results[0].issueId;
+    const id = await start();
+    const one = await waitFor(id, "working");
+    expect(
+      (await submit({ kind: "halt", target: one.issue.target })).status,
+    ).toBe(200);
+    fs.unlinkSync(paused);
+    const next = await start();
+    expect((await waitFor(next, "delivered")).result).toBe(
+      "Diagnosed privately",
+    );
+    expect((await waitFor(id, "halted")).issue.task.state).toBe("halted");
+    expect(fs.readFileSync(launched, "utf8").trim()).toBe("invoked");
+  });
   it("runs independent directories and inspections but serializes overlapping writes", async () => {
     mockPi();
     await up(true);
@@ -3449,7 +3582,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     const before = await get("/work");
     expect((await get("/workspaces")).workspaces).toEqual([]);
     const patch = (await preview({ description: reviewUrl })).choices[0];
-    expect(patch.label).toBe("Private patch review");
+    expect(patch.label).toBe("Private review · patch only");
     const key = randomUUID();
     const saved = await submit(add, key);
     expect(saved.status).toBe(200);
@@ -3475,7 +3608,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     expect((await submit(patch.action)).status).toBe(409);
     const choice = (await preview({ description: "review " + reviewUrl }))
       .choices[0];
-    expect(choice.label).toContain("read-only named checkout");
+    expect(choice.label).toBe("Private review · read-only checkout");
     const action = choice.action;
     expect(action).toMatchObject({
       kind: "review",
@@ -3584,7 +3717,10 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 
   it("checks the named workspace again after the patch download", async () => {
     const { add } = namedReviewFixture(
-      `echo '{}' > '${path.join(tmp.root, "workspaces.json")}'`,
+      `if [ ! -e '${tmp.root}/removed' ]; then
+        echo '{}' > '${path.join(tmp.root, "workspaces.json")}'
+        touch '${tmp.root}/removed'
+      fi`,
     );
     await up(true);
     expect((await submit(add)).status).toBe(200);
@@ -3593,8 +3729,19 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     expect(action.workspaceVersion).toBeTruthy();
     const response = await submit(action);
     const detail = await waitFor(response.body.results[0].issueId, "failed");
-    expect(detail.issue.attention.summary).toMatch(/workspace changed/i);
+    expect(detail.issue.attention.summary).toMatch(
+      /workspace changed.*resume this card/i,
+    );
     expect(detail.result).toBeUndefined();
+    // Resuming does not silently fall back to a patch-only review.
+    const resume = { kind: "resume", target: detail.issue.target };
+    expect((await submit(resume)).status).toBe(409);
+    expect((await submit(add)).status).toBe(200);
+    expect((await submit(resume)).status).toBe(200);
+    const retried = await waitFor(detail.issue.target.issueId, "delivered");
+    expect(retried.result).toBe("Read source");
+    expect(retried.issue.pullRequest.headSha).toEqual(action.headSha);
+    expect(retried.issue.task.paths).toEqual([add.path]);
   });
 
   it("pins unsubscribed PRs, checks the head again and gives the patch reviewer no tools", async () => {

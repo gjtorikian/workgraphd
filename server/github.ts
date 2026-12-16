@@ -16,10 +16,12 @@
  *     opened it (server/outcomes.ts).
  *
  *  5. Read-only discovery for the signed-in user, on explicit request.
+ *  6. Check results and short failure excerpts for a requested PR inspection.
  *
  * The subprocess seam is injectable (`setGhRunner`) because tests must never
  * spawn.
  */
+import { clean } from "./v1/journal.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -211,6 +213,118 @@ export function checkSummary(rows: unknown) {
     checksFailed: failed,
     checksTotal: rows.length,
   };
+}
+
+// Give the read-only inspector a bounded, redacted excerpt as untrusted
+// evidence. Keep the raw job log out of task storage.
+function failureExcerpt(raw: string) {
+  const lines = clean(raw, 512_000)
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z /, "")
+        .trim()
+        .slice(0, 360),
+    );
+  const at = lines.findIndex((line) =>
+    /##\[error\]|\berror(?::|\[)|\b(?:failed asserting|fail\b|failures?:|panic:|traceback|fatal:|exception:|npm err!)/i.test(
+      line,
+    ),
+  );
+  if (at < 0) return;
+  return lines
+    .slice(Math.max(0, at - 2), at + 9)
+    .join("\n")
+    .slice(0, 1800);
+}
+
+// Fetch checks only for an explicitly requested PR. Ignore external log
+// links and verify GitHub's job identity and SHA before reading any excerpt.
+export async function inspectChecks(cwd: string, url: string) {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) throw Error("Invalid GitHub PR");
+  const pr = JSON.parse(
+    await ghRunner(cwd, [
+      "pr",
+      "view",
+      ref.url,
+      "--json",
+      "url,headRefOid,statusCheckRollup",
+    ]),
+  );
+  const head = text(pr?.headRefOid);
+  const rows: unknown = pr?.statusCheckRollup;
+  if (
+    text(pr?.url).toLowerCase() !== ref.url.toLowerCase() ||
+    !/^[a-f0-9]{40}$/i.test(head) ||
+    !Array.isArray(rows)
+  )
+    throw Error("Invalid PR checks");
+  const failed = rows
+    .filter((row) => checkSummary([row]).checksFailed)
+    .slice(0, 12);
+  let jobs = 0;
+  const failures = await Promise.all(
+    failed.map(async (row) => {
+      const check = {
+        name: clean(text(row.name) || text(row.context), 120),
+        result: clean(text(row.conclusion) || text(row.state), 40),
+      };
+      const match =
+        /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)$/i.exec(
+          text(row.detailsUrl),
+        );
+      if (
+        row.__typename !== "CheckRun" ||
+        !match ||
+        match[1]!.toLowerCase() !== ref.repository.toLowerCase() ||
+        ++jobs > 3
+      )
+        return check;
+      const id = match[3]!;
+      try {
+        const job = JSON.parse(
+          await ghRunner(cwd, [
+            "api",
+            "repos/" + ref.repository + "/actions/jobs/" + id,
+          ]),
+        );
+        if (
+          job.head_sha !== head ||
+          String(job.id) !== id ||
+          String(job.run_id) !== match[2] ||
+          job.status !== "completed" ||
+          job.conclusion !== "failure"
+        )
+          return check;
+        const step = Array.isArray(job.steps)
+          ? job.steps.find(
+              (s: unknown) => isRecord(s) && s.conclusion === "failure",
+            )
+          : undefined;
+        const excerpt = await ghRunner(cwd, [
+          "run",
+          "view",
+          "--repo",
+          ref.repository,
+          "--job",
+          id,
+          "--log-failed",
+        ])
+          .then(failureExcerpt)
+          .catch(() => undefined);
+        return {
+          ...check,
+          url: match[0],
+          step: clean(text(step?.name), 140),
+          excerpt,
+        };
+      } catch {
+        return check;
+      }
+    }),
+  );
+  return { url: ref.url, head, ...checkSummary(rows), failures };
 }
 
 /** Query a specific linked PR; absence from an open-list page proves nothing. */

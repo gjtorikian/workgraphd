@@ -5,18 +5,21 @@ import { HttpError } from "../httpError.ts";
 import type { Registry } from "../registry.ts";
 import { resolveRepoRoot } from "../store.ts";
 import { piEnv } from "../piEnv.ts";
-import { hash } from "./journal.ts";
+import { hash, type Target } from "./journal.ts";
+import { pullLinks } from "./slackReview.ts";
 import { repository } from "./projects.ts";
 import {
   workspaceConfig,
   directory,
   words,
   namedReviewWorkspace,
+  namedWorkspaces,
 } from "./workspaces.ts";
 import { parsePullRequestUrl } from "../../shared/pullRequest.ts";
 
 export const TASKS = "tasks";
 export type PlanRequest = {
+  reviewTarget?: Target;
   description: string;
   paths?: string[];
   scratch?: boolean;
@@ -256,10 +259,108 @@ export function reviewPlan(
   });
 }
 
-export async function planTasks(registry: Registry, req: PlanRequest) {
+// A PR names a GitHub repository, irrespective of where it was cloned.
+// Keep comparisons in the multi-workspace resolver and let explicit paths win.
+function directPull(description: string) {
+  const links = pullLinks(description);
+  if (links.length !== 1) return;
+  const ref = parsePullRequestUrl(links[0]!);
+  if (!ref) return;
+  const request = description
+    .trim()
+    .replace(/^--cwd(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+/, "")
+    .replace(/^(?:(?:can|could|would) you |please )+/i, "");
+  const rest = request.replace(links[0]!, "<PR>");
+  // An incidental link must never redirect a task to a different project.
+  if (
+    !rest.includes("<PR>") ||
+    /\b(compare|contrast|across|between|versus|vs|both|and|with|differences?)\b/i.test(
+      rest,
+    )
+  )
+    return;
+  const readOnly =
+    /^(?:why|what|how|explain|diagnose|inspect|investigate|tell me why)\b/i.test(
+      rest,
+    );
+  if (
+    !readOnly &&
+    !/^(?:get <PR> green|fix (?:(?:ci|the build|the tests) (?:for|on) )?<PR>)[.!]?$/i.test(
+      rest,
+    )
+  )
+    return;
+  return {
+    ...ref,
+    readOnly,
+    failure:
+      readOnly && /\b(?:fail(?:s|ed|ing|ures?)?|broken|red)\b/i.test(rest),
+  };
+}
+
+// No network access during planning. Only an explicit failure question about
+// a single PR in the selected checkout can request check data when started.
+export function failureQuestion(plan: RunAction) {
+  if (plan.mode !== "inspect" || plan.paths.length !== 1) return;
+  const ref = directPull(plan.description);
+  if (
+    ref?.failure &&
+    repository(plan.paths[0]!)?.toLowerCase() === ref.repository.toLowerCase()
+  )
+    return ref.url;
+}
+
+function knownCheckouts(
+  registry: Registry,
+  repos: ReadonlyMap<string, string>,
+  name: string,
+) {
+  const key = name.toLowerCase();
+  const projects = registry
+    .list()
+    .filter((p) => repos.get(p.id)?.toLowerCase() === key);
+  if (projects.length) {
+    // The index avoids running git in every checkout on every preview.
+    // Revalidate only exact matches in case a remote changed since startup.
+    for (const p of projects) {
+      if (repository(p.path)?.toLowerCase() !== key)
+        throw new HttpError(
+          409,
+          "Registered repository changed. Specify the checkout with --cwd.",
+        );
+    }
+    return projects.map((p) => p.path);
+  }
+  return [
+    ...new Set(
+      namedWorkspaces()
+        .filter((w) => w.githubRepository?.toLowerCase() === key)
+        .map((w) => w.path),
+    ),
+  ];
+}
+
+export async function planTasks(
+  registry: Registry,
+  req: PlanRequest,
+  repos: ReadonlyMap<string, string>,
+) {
   let choices: string[][] = [req.paths ?? []];
-  let readOnly = req.readOnly;
+  const pr = req.scratch ? undefined : directPull(req.description);
+  let readOnly = req.readOnly || pr?.readOnly;
   if (!req.paths?.length && !req.scratch) {
+    if (pr) {
+      const roots = knownCheckouts(registry, repos, pr.repository);
+      if (roots.length > 30)
+        throw new HttpError(
+          409,
+          "Too many matches. Specify a path with --cwd.",
+        );
+      if (roots.length)
+        return roots.map((root) =>
+          proposal(registry, { ...req, paths: [root], readOnly }),
+        );
+    }
     const options = workspaceConfig();
     // Match longer names first so "widget" cannot also match "widget-api".
     let phrase = " " + words(req.description) + " ";
@@ -332,7 +433,7 @@ export async function planTasks(registry: Registry, req: PlanRequest) {
             409,
             "No local match for " +
               name +
-              ". Supply --cwd or choose --scratch.",
+              '. Add "dir is at ~/path" to the task or use --cwd PATH.',
           );
         if (choices.length * matches.length > 30)
           throw new HttpError(
@@ -343,29 +444,36 @@ export async function planTasks(registry: Registry, req: PlanRequest) {
       }
     }
   }
-  return choices.map((paths) => {
-    const action = bind(registry, { ...req, paths, readOnly });
-    const label =
-      action.mode === "workflow"
-        ? action.projectId
-          ? "Project workflow · review locally · PR by request"
-          : "One-off workflow · " +
-            (action.baseBranch ?? "detached HEAD") +
-            " @ " +
-            action.baseCommit!.slice(0, 8) +
-            " · review locally" +
-            (action.githubRepository && action.baseBranch
-              ? " · PR by request"
-              : "")
-        : action.mode === "inspect"
-          ? "Read-only inspection"
-          : paths.length
-            ? "Pi in checkout · can edit"
-            : "Pi in private task directory";
-    return {
-      label,
-      location: action.paths.join(" + ") || "New task directory",
-      action,
-    };
-  });
+  return choices.map((paths) =>
+    proposal(registry, { ...req, paths, readOnly }),
+  );
+}
+
+function proposal(registry: Registry, req: PlanRequest) {
+  const action = bind(registry, req);
+  const paths = action.paths;
+  const label =
+    action.mode === "workflow"
+      ? action.projectId
+        ? "Project workflow · review locally · PR by request"
+        : "One-off workflow · " +
+          (action.baseBranch ?? "detached HEAD") +
+          " @ " +
+          action.baseCommit!.slice(0, 8) +
+          " · review locally" +
+          (action.githubRepository && action.baseBranch
+            ? " · PR by request"
+            : "")
+      : action.mode === "inspect"
+        ? failureQuestion(action)
+          ? "Read-only inspection · GitHub checks and failure excerpts"
+          : "Read-only inspection"
+        : paths.length
+          ? "Pi in checkout · can edit"
+          : "Pi in private task directory";
+  return {
+    label,
+    location: action.paths.join(" + ") || "New task directory",
+    action,
+  };
 }

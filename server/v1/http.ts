@@ -267,7 +267,7 @@ export function api(app: Express, v: View, c: Commands) {
     const url = slack
       ? links[0]
       : automatic &&
-        /^(?:review\s+)?(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)$/i.exec(
+        /^(?:(?:(?:can|could|would) you )?(?:please )?review\s+)?(https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*)(?:\/(?:changes|files))?\/?\s*[?!.]?$/i.exec(
           request.description.trim(),
         )?.[1];
     if (url) {
@@ -281,18 +281,19 @@ export function api(app: Express, v: View, c: Commands) {
         choices: [
           {
             label:
-              row.projectId !== TASKS
-                ? "Private project review"
-                : "workspaceVersion" in row
-                  ? "Private review · read-only named checkout"
-                  : "Private patch review",
+              row.projectId !== TASKS || "workspaceVersion" in row
+                ? "Private review · read-only checkout"
+                : "Private review · patch only",
             location: row.url + " · " + row.headSha.slice(0, 8),
             action: { ...row, kind: "review" },
           },
         ],
       });
     }
-    res.json({ hostId, choices: await planTasks(v.registry, request) });
+    res.json({
+      hostId,
+      choices: await planTasks(v.registry, request, v.repos),
+    });
   });
   r.get("/projects/:p/issues/:i", async (req, res) => {
     const { p, i } = req.params;
