@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { Issue } from "../../shared/types.ts";
-import { issuePullRequest } from "../../shared/pullRequest.ts";
+import {
+  issuePullRequest,
+  parsePullRequestUrl,
+} from "../../shared/pullRequest.ts";
 import { openPulls } from "../github.ts";
 import { HttpError } from "../httpError.ts";
 import { atomic, patchIssue } from "../store.ts";
@@ -47,7 +50,29 @@ export async function pushTarget(
       "No existing branch is linked to this card. Use workg deliver REF for a new PR. Nothing pushed.",
     );
   const cwd = v.entry(p).path;
-  const { repo } = destination({ source: cwd, repo: v.repos.get(p) });
+  return resolvePushTarget(
+    p,
+    i.id,
+    cwd,
+    v.repos.get(p),
+    link.url,
+    i.pullRequest?.githubHead ||
+      i.metadata.workgraphd_delivery_commit ||
+      i.metadata.workgraphd_review_head,
+  );
+}
+
+export async function resolvePushTarget(
+  p: string,
+  id: string,
+  cwd: string,
+  repository: string | undefined,
+  url: string,
+  seen: unknown,
+): Promise<PushTarget> {
+  const link = parsePullRequestUrl(url);
+  if (!link) stop("No valid PR to update. Nothing pushed.");
+  const { repo } = destination({ source: cwd, repo: repository });
   if (link.repository.toLowerCase() !== repo.toLowerCase())
     stop("Linked PR belongs to a different repository. Nothing pushed.");
   const [pr] = await openPulls(cwd, repo, link.url, undefined, true).catch(
@@ -70,17 +95,13 @@ export async function pushTarget(
   )
     stop("Cannot update a base branch. Nothing pushed.");
   git(cwd, "check-ref-format", "refs/heads/" + branch);
-  const seen =
-    i.pullRequest?.githubHead ||
-    i.metadata.workgraphd_delivery_commit ||
-    i.metadata.workgraphd_review_head;
   if (seen && seen !== pr.headSha)
     stop(
       "PR head changed. Refresh the PR and inspect the new changes. Nothing pushed.",
     );
   return {
     projectId: p,
-    issueId: i.id,
+    issueId: id,
     url: link.url,
     headSha: pr.headSha,
     branch,
@@ -163,6 +184,7 @@ async function reviewedCommit(
   if (git(s.cwd, "rev-parse", pin.headSha + "^{tree}") === tree)
     return pin.headSha;
   if (
+    s.cwd === s.source &&
     tip !== pin.headSha &&
     git(s.cwd, "rev-parse", tip + "^{tree}") === tree
   ) {
@@ -191,8 +213,10 @@ async function reviewedCommit(
       baseCommit: pin.headSha,
       tree,
       title:
-        clean(s.issue.title, 180).replace(/\s+/g, " ").trim() ||
-        "Update pull request",
+        s.cwd !== s.source
+          ? "Address review feedback on #" + pin.url.split("/").at(-1)
+          : clean(s.issue.title, 180).replace(/\s+/g, " ").trim() ||
+            "Update pull request",
     },
     env,
   );
@@ -207,6 +231,53 @@ export async function pushVerified(
 ) {
   const { projectId: p, issueId: id } = pin;
   const source = v.deliverySource(p, id);
+  const { commit, issue } = await pushTree(
+    v.journal,
+    r,
+    pin,
+    source,
+    guard,
+    () => pushTarget(v, p, guard()),
+    external,
+  );
+  atomic(source.cwd, () => {
+    // GitHub may have reported our own write before the local transaction.
+    const next = v.raw(p, id);
+    if (
+      next.metadata.workgraph_workflow_run_id !==
+        issue.metadata.workgraph_workflow_run_id ||
+      issuePullRequest(next)?.url !== pin.url ||
+      verifiedTree(source.cwd, next).tree !==
+        issue.metadata.workgraph_accepted_tree
+    )
+      stop("The issue changed during delivery. Inspect " + pin.url + ".");
+    patchIssue(
+      source.cwd,
+      id,
+      {
+        metadata: {
+          workgraph_delivery: "published",
+          workgraphd_delivery_url: pin.url,
+          workgraphd_delivery_commit: commit,
+          workgraphd_command: r.commandId,
+          workgraphd_push_request: "",
+        },
+      },
+      uiActor(),
+    );
+  });
+  recordPush(r, pin, commit);
+}
+
+export async function pushTree(
+  journal: View["journal"],
+  r: Receipt,
+  pin: PushTarget,
+  source: DeliverySource,
+  guard: () => Issue,
+  refresh: () => Promise<PushTarget>,
+  external: () => void,
+) {
   const { remote } = destination(source);
   const opts = {
     cwd: source.cwd,
@@ -221,7 +292,7 @@ export async function pushVerified(
   };
   const ref = "refs/heads/" + pin.branch;
   const commit = await reviewedCommit(source, pin, opts.env);
-  const fresh = await pushTarget(v, p, guard());
+  const fresh = await refresh();
   if (
     fresh.url !== pin.url ||
     fresh.branch !== pin.branch ||
@@ -257,7 +328,7 @@ export async function pushVerified(
   if (commit !== pin.headSha) {
     // The ancestry proof guarantees fast-forward. The exact lease also
     // prevents recreating a deleted branch or pushing after a rewind.
-    v.journal.pinPush(r, { ...pin, commit });
+    journal.pinPush(r, { ...pin, commit });
     external();
     try {
       await exec(
@@ -283,40 +354,18 @@ export async function pushVerified(
       );
     }
   }
-  atomic(source.cwd, () => {
-    // GitHub may have reported our own write before the local transaction.
-    const next = v.raw(p, id);
-    if (
-      next.metadata.workgraph_workflow_run_id !==
-        issue.metadata.workgraph_workflow_run_id ||
-      issuePullRequest(next)?.url !== pin.url ||
-      verifiedTree(source.cwd, next).tree !==
-        issue.metadata.workgraph_accepted_tree
-    )
-      stop("The issue changed during delivery. Inspect " + pin.url + ".");
-    patchIssue(
-      source.cwd,
-      id,
-      {
-        metadata: {
-          workgraph_delivery: "published",
-          workgraphd_delivery_url: pin.url,
-          workgraphd_delivery_commit: commit,
-          workgraphd_command: r.commandId,
-          workgraphd_push_request: "",
-        },
-      },
-      uiActor(),
-    );
-  });
+  return { commit, issue };
+}
+
+export function recordPush(r: Receipt, pin: PushTarget, commit: string) {
   r.summary =
     (commit === pin.headSha ? "Already current at " : "Pushed ") +
     commit.slice(0, 7) +
     " · " +
     pin.url;
   r.results.push({
-    projectId: p,
-    issueId: id,
+    projectId: pin.projectId,
+    issueId: pin.issueId,
     outcome: commit === pin.headSha ? "up-to-date" : "pushed",
   });
 }

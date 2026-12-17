@@ -7,11 +7,20 @@ import { fileURLToPath } from "node:url";
 import { HttpError } from "../httpError.ts";
 import {
   editRevision,
+  fetchGithubPullRequest,
   reviewSource,
   headFor,
   inspectChecks,
 } from "../github.ts";
 import { pullLinks } from "./slackReview.ts";
+import { parsePullRequestUrl } from "../../shared/pullRequest.ts";
+import {
+  pushTree,
+  recordPush,
+  resolvePushTarget,
+  type PushTarget,
+} from "./push.ts";
+import { repository } from "./projects.ts";
 import {
   instructionsFor,
   latestReviewHead,
@@ -93,6 +102,7 @@ type EditSource = {
 type Task = {
   // Freeze the discussion separately from the confirmed workspace and request.
   issueContext?: string;
+  pushRequest?: string;
   edits?: EditSource;
   id: string;
   plan: RunAction;
@@ -115,6 +125,7 @@ type Task = {
   reason?: string;
 };
 type Control = {
+  pushReviewedHead?: string;
   kind: string;
   target?: Target;
   instructions?: string;
@@ -271,13 +282,15 @@ export class Tasks {
     private registry: Registry,
     private triage: Triage,
     private cache?: PullRequestCache,
+    private pushReady?: (id: string) => void,
   ) {
     this.j.db.exec(
       "CREATE TABLE IF NOT EXISTS host_tasks(id TEXT PRIMARY KEY, body TEXT NOT NULL)",
     );
   }
   start() {
-    for (const t of this.all())
+    for (const t of this.all()) {
+      if (t.state === "verified" && t.pushRequest) this.pushReady?.(t.id);
       if (t.state === "working") {
         this.finish(
           t,
@@ -285,6 +298,7 @@ export class Tasks {
           "The host restarted. Inspect the last attempt before retrying.",
         );
       }
+    }
     this.stopped = false;
     this.pump();
   }
@@ -416,12 +430,14 @@ export class Tasks {
     return result;
   }
   private card(t: Task, queue?: ReturnType<Tasks["queue"]>) {
+    const push = this.editReceipt(t);
+    const pushFailed = push?.state === "rejected" || push?.state === "unknown";
     const delivery = t.local?.published;
-    const url = delivery?.url ?? t.review?.url;
+    const url = delivery?.url ?? t.review?.url ?? t.edits?.url;
     const pullRequest = url
       ? linkedPull(
           url,
-          delivery?.commit ?? t.review?.headSha,
+          delivery?.commit ?? t.review?.headSha ?? t.edits?.headSha,
           this.cache?.get(url),
         )
       : undefined;
@@ -472,9 +488,10 @@ export class Tasks {
         ? undefined
         : {
             attentionId: hash(t.id, run.run, t.state),
-            kind: t.state === "failed" ? "escalated" : t.state,
+            kind: t.state === "failed" || pushFailed ? "escalated" : t.state,
             summary: clean(
-              (t.state === "delivered" && pullSummary(pullRequest)) ||
+              (pushFailed && push.summary) ||
+                (t.state === "delivered" && pullSummary(pullRequest)) ||
                 (moved && movedReviewHint(moved)) ||
                 t.reason ||
                 run.output ||
@@ -485,6 +502,14 @@ export class Tasks {
           };
     return {
       target: { projectId: TASKS, issueId: t.id, version: version(t) },
+      ...(push
+        ? {
+            pushStatus:
+              push.state === "pending"
+                ? "Pushing verified change…"
+                : push.summary,
+          }
+        : {}),
       title: taskTitle(t),
       status: done
         ? "closed"
@@ -614,15 +639,129 @@ export class Tasks {
       throw new HttpError(409, "No reviewed implementation awaiting delivery.");
     return this.reviewedSource(t);
   }
+  private editBinding(t: Task) {
+    return hash(
+      t.id,
+      t.plan,
+      t.edits?.issueId,
+      t.edits?.headSha,
+      t.turns[0]?.run,
+    );
+  }
+  private editReceipt(t: Task) {
+    if (!t.pushRequest || !t.edits) return;
+    const receipt = this.j.receipt(t.pushRequest)?.body;
+    const pin = receipt?.pushTarget;
+    if (
+      pin?.projectId === TASKS &&
+      pin.issueId === t.id &&
+      pin.url === t.edits.url &&
+      pin.headSha === t.edits.headSha &&
+      pin.binding === this.editBinding(t)
+    )
+      return receipt;
+  }
+  private editTarget(plan: RunAction, edits: EditSource, id = "") {
+    const cwd = plan.paths[0]!;
+    const repo = repository(cwd);
+    if (
+      !repo ||
+      parsePullRequestUrl(edits.url)?.repository.toLowerCase() !==
+        repo.toLowerCase() ||
+      plan.baseCommit !== edits.headSha
+    )
+      throw new HttpError(409, "Review source changed. Nothing pushed.");
+    return resolvePushTarget(TASKS, id, cwd, repo, edits.url, edits.headSha);
+  }
+  pendingEditPush(id: string) {
+    const t = this.get(id);
+    if (t.closed || t.state !== "verified" || this.stopped) return;
+    const receipt = this.editReceipt(t);
+    if (receipt?.state === "applied" && !receipt.pushTarget?.commit)
+      return { target: this.card(t).target, receipt };
+  }
+  async pushEdit(target: Target, r: Receipt, external: () => void) {
+    const id = target.issueId;
+    const guard = () => {
+      const t = this.get(id);
+      if (
+        this.stopped ||
+        target.projectId !== TASKS ||
+        version(t) !== target.version ||
+        !t.edits ||
+        t.closed ||
+        t.state !== "verified" ||
+        !t.local ||
+        t.local.published
+      )
+        throw new HttpError(
+          409,
+          "Choose an open, verified edit from a PR review. Nothing pushed.",
+        );
+      this.validate(t.plan, undefined, t.edits);
+      return t;
+    };
+    const t = guard();
+    if (
+      this.j
+        .unknown()
+        .some(
+          (u) =>
+            u.scope === hash(TASKS, t.edits!.url) ||
+            u.scope === hash(TASKS, id),
+        )
+    )
+      throw new HttpError(409, "Reconcile an earlier uncertain effect first.");
+    const refresh = () => this.editTarget(t.plan, t.edits!, id);
+    const pin = r.pushTarget ?? (await refresh());
+    if (
+      pin.issueId !== id ||
+      pin.headSha !== t.edits!.headSha ||
+      pin.url !== t.edits!.url ||
+      (pin.binding && this.editReceipt(t)?.commandId !== r.commandId)
+    )
+      throw new HttpError(409, "Review edit request changed. Nothing pushed.");
+    const source = this.reviewedSource(guard());
+    source.repo = repository(source.source);
+    const { commit } = await pushTree(
+      this.j,
+      r,
+      pin,
+      source,
+      () => this.reviewedSource(guard()).issue,
+      refresh,
+      external,
+    );
+    recordPush(r, pin, commit);
+    t.local!.published = { url: pin.url, commit };
+    t.local!.publishable = false;
+    t.state = "delivered";
+    delete t.pushRequest;
+    latest(t).output = r.summary;
+    this.save(t);
+    // A cached observation of the old head would mark our own push stale.
+    // A status read failure cannot undo a confirmed Git update.
+    if (this.cache) {
+      try {
+        const status = await fetchGithubPullRequest(source.source, pin.url);
+        await this.cache.save([status]);
+        this.j.change({ topic: "work", projectId: TASKS });
+      } catch {
+        // The regular PR poller will retry.
+      }
+    }
+  }
   // Archiving removes delivery authority, but the reviewed tree is still
   // useful. Only return the diff after checking the same proof as delivery.
   diff(id: string) {
-    const source = this.reviewedSource(this.get(id));
+    const source = this.reviewedSource(this.get(id), true);
     return { target: source.target, diff: resultDiff(source) };
   }
-  private reviewedSource(t: Task): DeliverySource {
+  private reviewedSource(t: Task, forDiff = false): DeliverySource {
     const id = t.id;
-    if (t.state !== "verified" || !t.local)
+    const pushedEdit =
+      forDiff && t.edits && t.state === "delivered" && t.local?.published;
+    if ((!pushedEdit && t.state !== "verified") || !t.local)
       throw new HttpError(409, "No reviewed implementation awaiting delivery.");
     // The preview reads the issue and its proof synchronously. A publication
     // reopens both after each async step so a stale proof cannot be reused.
@@ -716,8 +855,8 @@ export class Tasks {
       executionId: turn.run,
     }));
   }
-  // Never run in the source tree or inherit the branch currently checked out
-  // there. A detached private copy has no destination for automatic delivery.
+  // Never inherit the branch currently checked out in the source tree.
+  // Only the host can update the reviewed PR from this detached copy.
   private editPlan(source: EditSource, description: string): RunAction {
     const { url, headSha, subscription } = source;
     const base = reviewPlan(this.registry, url, subscription);
@@ -820,13 +959,21 @@ export class Tasks {
     };
   }
   async startEdits(action: Control, r: Receipt) {
+    const { pushReviewedHead, ...previewAction } = action;
     const preview = () => {
       const fresh = this.editsFor(action.target!, action.instructions!);
-      if (hash(fresh.action) !== hash(action))
+      if (
+        hash(fresh.action) !== hash(previewAction) ||
+        (pushReviewedHead && pushReviewedHead !== fresh.source.headSha)
+      )
         throw new HttpError(409, "Review or workspace changed. Preview again.");
       return fresh;
     };
-    const { url, headSha } = preview().action;
+    const initial = preview();
+    const { url, headSha } = initial.action;
+    const pin = pushReviewedHead
+      ? await this.editTarget(initial.plan, initial.source)
+      : undefined;
     const changedPaths = await editRevision(
       process.env.WORKGRAPHD_STATE_DIR!,
       url,
@@ -846,6 +993,13 @@ export class Tasks {
         (running(t) || t.state === "decision" || t.state === "verified"),
     );
     if (existing) {
+      if (pin && this.editReceipt(existing)?.state !== "applied")
+        throw new HttpError(
+          409,
+          "These edits already exist. After verification, use workg push tasks/" +
+            existing.id +
+            ".",
+        );
       // A task created before we recorded the PR's paths can now discover
       // its checks. Retry that preflight only on an explicit edit request.
       if (
@@ -873,7 +1027,7 @@ export class Tasks {
       r.summary = "Already requested. Continue in tasks/" + existing.id + ".";
       return;
     }
-    this.submit(plan, r, { edits: source });
+    this.submit(plan, r, { edits: source, pin });
   }
   private validate(
     plan: RunAction,
@@ -1076,12 +1230,14 @@ export class Tasks {
       review,
       freshHead,
       edits,
+      pin,
       changedPaths,
     }: {
       issueContext?: string;
       review?: Task["review"];
       freshHead?: string;
       edits?: EditSource;
+      pin?: PushTarget;
       changedPaths?: string[];
     } = {},
   ) {
@@ -1108,6 +1264,10 @@ export class Tasks {
           },
         ],
       };
+      if (pin && edits) {
+        t.pushRequest = r.commandId;
+        r.pushTarget = { ...pin, issueId: t.id, binding: this.editBinding(t) };
+      }
     } else {
       const target = action.target;
       if (!target) throw new HttpError(400, "Choose a task.");
@@ -1127,9 +1287,11 @@ export class Tasks {
         }
         this.finish(t, "halted", "Stopped by operator.");
       } else if (action.kind === "close") {
+        delete t.pushRequest;
         t.closed = true;
         this.save(t);
       } else {
+        if (action.kind !== "answer") delete t.pushRequest;
         if (action.kind === "answer" && action.decisionId !== latest(t).run)
           throw new HttpError(409, "Question changed.");
         this.validate(t.plan, t.review, t.edits);
@@ -1188,6 +1350,13 @@ export class Tasks {
           ? "Private review queued for " + freshHead.slice(0, 8)
           : "Task queued"
         : "Task stopped";
+    if (pin)
+      r.summary =
+        "Edits queued. After checks and independent review, push to " +
+        pin.url +
+        " at " +
+        pin.headSha.slice(0, 8) +
+        ".";
     setImmediate(() => this.pump());
   }
   private enqueue(t: Task) {
@@ -1208,6 +1377,7 @@ export class Tasks {
     if (t.review && (state === "delivered" || state === "failed"))
       latest(t).reviewResult = state === "delivered" ? "completed" : "failed";
     t.state = state;
+    if (state !== "decision" && state !== "verified") delete t.pushRequest;
     t.reason = reason;
     this.save(t);
     this.j.observe(() =>
@@ -1222,6 +1392,8 @@ export class Tasks {
       ),
     );
     if (!this.stopped) setImmediate(() => this.pump());
+    if (state === "verified" && t.pushRequest && !this.stopped)
+      this.pushReady?.(t.id);
   }
   private pump() {
     if (this.stopped) return;

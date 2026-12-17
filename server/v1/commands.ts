@@ -62,6 +62,7 @@ export const validator = (name: string) =>
 const valid = validator("Command");
 interface Action {
   kind: string;
+  pushReviewedHead?: string;
   receiptId?: string;
   name?: string;
   workspaceVersion?: string;
@@ -166,6 +167,8 @@ export class Commands {
         const push = pushRequest(request);
         if (
           (push || pushIntent(request)) &&
+          !a.pushReviewedHead &&
+          !(p === TASKS && a.kind === "follow-up" && push === "push") &&
           (!push ||
             !["follow-up", "answer"].includes(a.kind) ||
             !a.target ||
@@ -283,6 +286,16 @@ export class Commands {
               receipt,
               a.workspaceVersion,
             );
+          } else if (
+            a.kind === "follow-up" &&
+            push === "push" &&
+            !a.pushReviewedHead
+          ) {
+            await this.view.tasks.pushEdit(a.target!, receipt, () => {
+              external = true;
+            });
+          } else if (a.pushReviewedHead) {
+            conflict("Start edits from the reviewed PR first.");
           } else if (a.kind === "deliver") {
             await this.view.tasks.deliver(
               a as unknown as Deliver,
@@ -378,6 +391,44 @@ export class Commands {
         ).unref(),
       ),
     ]);
+  }
+  evaluateEditPush(id: string) {
+    const v = this.view,
+      j = v.journal;
+    if (!v.active || v.reviewSession || !v.tasks) return;
+    const tasks = v.tasks;
+    const task = withIssueControl("workgraphd", TASKS, async () => {
+      const ready = tasks.pendingEditPush(id);
+      if (
+        !ready ||
+        ready.receipt.hostId !== v.hostId ||
+        !j.beginPush(ready.receipt)
+      )
+        return;
+      const r = ready.receipt;
+      let external = false;
+      try {
+        await tasks.pushEdit(ready.target, r, () => {
+          external = true;
+        });
+        r.state = "applied";
+        j.finish(r);
+      } catch (e) {
+        r.state = external ? "unknown" : "rejected";
+        r.summary =
+          e instanceof HttpError
+            ? clean(e.message)
+            : "Cannot confirm delivery. Inspect the PR and receipt.";
+        j.finish(r, 409, external ? "unknown" : "push_failed");
+      }
+      j.change({ topic: "work", projectId: TASKS });
+    });
+    this.inFlight.add(task);
+    void task
+      .finally(() => this.inFlight.delete(task))
+      .catch(() => {
+        j.degraded = true;
+      });
   }
   // Triggered by the same store refresh that observes a completed review.
   // The original command receipt is the only authority to publish.
@@ -643,7 +694,15 @@ export class Commands {
       const cancel = (req: Parameters<RunManager["haltIssue"]>[1]) =>
         runs.haltIssue(p, req);
       if (k === "answer" || k === "follow-up") {
-        const instruction = pushRequest(a.instructions);
+        if (
+          a.pushReviewedHead &&
+          (reviewState(issue) !== "done" ||
+            issue.metadata.workgraphd_review_head !== a.pushReviewedHead)
+        )
+          conflict("Review changed. Inspect the new PR head before editing.");
+        const instruction = a.pushReviewedHead
+          ? "fix"
+          : pushRequest(a.instructions);
         if (
           k === "follow-up" &&
           /^(?:cancel (?:the )?push|do not push|don't push|keep (?:it )?local)[.!]?$/i.test(
@@ -666,6 +725,8 @@ export class Commands {
         }
         const pin = instruction ? await pushTarget(v, p, issue) : undefined;
         if (pin) {
+          if (a.pushReviewedHead && pin.headSha !== a.pushReviewedHead)
+            conflict("The reviewed PR changed. Nothing started.");
           guard();
           if (instruction === "push" && waitingForDelivery(issue)) {
             await pushVerified(v, r, pin, guard, external);

@@ -967,11 +967,12 @@ components:
         instructions: { $ref: '#/components/schemas/Text' }
     ReviewEdits:
       type: object
-      description: Start a separate local workflow from an existing review at the exact reviewed PR commit.
+      description: Start a separate workflow at the reviewed PR commit. Edits stay local unless the operator supplies pushReviewedHead.
       additionalProperties: false
       required: [kind, target, instructions, url, headSha, workspaceVersion]
       properties:
         kind: { const: review-edits }
+        pushReviewedHead: { $ref: '#/components/schemas/Sha', description: "With review-edit-push, authorize one verified update to this PR at the exact reviewed head." }
         target: { $ref: '#/components/schemas/Target' }
         instructions: { $ref: '#/components/schemas/Text' }
         url: { $ref: '#/components/schemas/PullUrl' }
@@ -1043,6 +1044,7 @@ components:
       required: [kind, target, instructions]
       properties:
         kind: { const: follow-up }
+        pushReviewedHead: { $ref: '#/components/schemas/Sha', description: "With review-edit-push, start project review edits and push after verification at this exact reviewed head." }
         target: { $ref: '#/components/schemas/Target' }
         instructions: { $ref: '#/components/schemas/Text' }
     IssueControl:

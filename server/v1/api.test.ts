@@ -1789,6 +1789,162 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
   }
   const submit = (action: object, commandId = randomUUID()) =>
     post({ hostId, commandId, action });
+  it.each(["manual", "queued", "moved"])(
+    "publishes a private review edit only from its verified tree (%s)",
+    async (mode) => {
+      const { git, bare, change, calls } = await result(false, true);
+      const url = "https://github.com/example/demo/pull/7";
+      const head = git("rev-parse", "HEAD");
+      const state = path.join(tmp.root, "state");
+      const route = "/projects/tasks/issues/";
+      const env = {
+        GIT_ALLOW_PROTOCOL: "file",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+      await stop();
+      const st = fs.statSync(dir);
+      const review = {
+        id: "t-review12345",
+        state: "delivered",
+        revision: 1,
+        closed: false,
+        review: {
+          url,
+          headSha: head,
+          subscription: "demo",
+          context: { kind: "head", commit: head },
+        },
+        plan: {
+          kind: "run",
+          mode: "inspect",
+          paths: [dir],
+          description: "Review " + url,
+          workspaceVersion: hash(
+            [[dir, st.dev, st.ino, "example/demo", "demo"]],
+            "inspect",
+          ),
+        },
+        turns: [
+          {
+            run: "original",
+            at: new Date().toISOString(),
+            input: "Review " + url,
+            output: "Edit notes",
+          },
+        ],
+      };
+      let journal = new Journal(path.join(state, "state.db"), () => {});
+      journal.db
+        .prepare("INSERT INTO host_tasks VALUES (?,?)")
+        .run(review.id, JSON.stringify(review));
+      journal.close();
+      await up(true, env);
+      const reviewTarget = (await get(route + review.id)).issue.target;
+      const preview = (await fetch(base + "/task-plans", {
+        headers,
+        method: "POST",
+        body: JSON.stringify({
+          hostId,
+          reviewTarget,
+          description: "ok make the edits",
+        }),
+      }).then((r) => r.json())) as any;
+      expect(preview.choices, JSON.stringify(preview)).toHaveLength(1);
+      const { action } = preview.choices[0];
+      expect(action.pushReviewedHead).toBeUndefined();
+      headers["X-Workgraph-Client"] = "slack";
+      expect((await submit({ ...action, pushReviewedHead: head })).status).toBe(
+        403,
+      );
+      delete headers["X-Workgraph-Client"];
+      expect(
+        (await submit({ ...action, pushReviewedHead: "f".repeat(40) })).status,
+      ).toBe(409);
+      const commandId = randomUUID();
+      const start = await submit(
+        mode === "manual" ? action : { ...action, pushReviewedHead: head },
+        commandId,
+      );
+      expect(start.status, JSON.stringify(start.body)).toBe(200);
+      const id = start.body.results[0].issueId;
+      expect(start.body.pushTarget?.headSha).toBe(
+        mode === "manual" ? undefined : head,
+      );
+      expect(calls()).toEqual([]);
+      await vi.waitFor(
+        async () => {
+          const { issue } = await get(route + id);
+          expect(issue.task.state, JSON.stringify(issue)).toBe("decision");
+          if (mode !== "manual")
+            expect(issue.pushStatus).toContain("Edits queued");
+        },
+        { timeout: 5000 },
+      );
+      await stop();
+      // Stand in for the offline worker with a saved, passing proof. Keep
+      // the grant, plan and target that the real operator command created.
+      const cwd = path.join(state, "tasks", id, "checkout");
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.cpSync(dir, cwd, { recursive: true });
+      journal = new Journal(path.join(state, "state.db"), () => {});
+      journal.db
+        .prepare(
+          "UPDATE host_tasks SET body=json_set(body, '$.state','verified','$.local.issueId',?) WHERE id=?",
+        )
+        .run(change, id);
+      journal.close();
+      if (mode === "moved")
+        fs.writeFileSync(
+          path.join(tmp.root, "head.json"),
+          JSON.stringify({ headRefOid: "e".repeat(40) }),
+        );
+      await up(true, env);
+      if (mode === "manual") {
+        const { issue } = await get(route + id);
+        expect(issue.pushStatus).toBeUndefined();
+        const push = {
+          kind: "follow-up",
+          target: issue.target,
+          instructions: "push",
+        };
+        headers["X-Workgraph-Client"] = "slack";
+        expect((await submit(push)).status).toBe(403);
+        delete headers["X-Workgraph-Client"];
+        expect(calls()).toEqual([]);
+        const pushed = await submit(push);
+        expect(pushed.status, JSON.stringify(pushed.body)).toBe(200);
+        expect((await submit(push)).status).toBe(409);
+      } else {
+        await vi.waitFor(
+          async () => {
+            const r = await get("/commands/" + commandId);
+            expect(
+              r.state === "rejected" || r.summary.startsWith("Pushed "),
+            ).toBe(true);
+          },
+          { timeout: 5000 },
+        );
+      }
+      const { issue } = await get(route + id);
+      if (mode === "moved") {
+        expect(issue.task.state).toBe("verified");
+        expect(issue.pushStatus).toContain("changed");
+        expect(issue.attention.kind).toBe("escalated");
+        expect(calls()).toEqual([]);
+      } else {
+        expect(issue.task.state, JSON.stringify(issue)).toBe("delivered");
+        expect(issue.pullRequest.url).toBe(url);
+        expect((await get(route + id + "/diff")).diff).toContain("+reviewed");
+        expect(git("--git-dir=" + bare, "show", "pr-7:notes.txt")).toBe(
+          "reviewed",
+        );
+        expect(git("--git-dir=" + bare, "rev-parse", "pr-7^")).toBe(head);
+        expect(calls()).toEqual(["ls-remote", "push"]);
+      }
+    },
+  );
+
   it("shows only the verified diff of an archived task and keeps delivery disabled", async () => {
     const { git, change, calls } = await result();
     const baseCommit = git("rev-parse", "HEAD");

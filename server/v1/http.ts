@@ -138,6 +138,7 @@ export function api(app: Express, v: View, c: Commands) {
               "host-tasks",
               "review-batches",
               "review-edits",
+              "review-edit-push",
               "review-latest",
               "manual-delivery",
               "pr-push",
@@ -408,6 +409,7 @@ export function api(app: Express, v: View, c: Commands) {
         "review",
         "review-batch",
       ].includes(action?.kind) ||
+        action?.pushReviewedHead ||
         (action?.kind === "follow-up" &&
           typeof action.instructions === "string" &&
           pushRequest(action.instructions)))

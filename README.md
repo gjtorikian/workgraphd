@@ -88,11 +88,13 @@ A subscription takes precedence. Otherwise the host matches the base repository 
 
 Pi runs in the private task directory. Its only tools are `repo_read`, `repo_list` and `repo_search`, supplied by the packaged review source extension. They query Git objects at that commit with lazy fetching disabled. They never read local edits, follow symlinks or run code from a PR. Treat committed files as data shared with the selected model. Subscribed project reviews follow their existing policy.
 
-### Start local edits from a completed review
+### Start edits from a completed review
 
 A reply such as `Handle all the MEDIUM/LOW work` starts a separate local workflow on **Enter** in the Inbox or on submission in Rex. The operator can preview edits first with **e** in the Inbox, **Inspect run → Start local edits** in Rex or `workg fix REF "Fix the test" --preview` in a shell. The original review keeps its read-only tools. A named checkout containing the reviewed PR commit is sufficient. No repository subscription is created.
 
-Send `reviewTarget` and the request as `description` to `POST /api/v1/task-plans` with the host ID. The host supplies the checkout and returns a `review-edits` action. Previewing has no side effects. The client submits the action unchanged in a command envelope when the operator requests local edits. The host rechecks the card version, workspace and open PR head, then queues a task in a detached copy at that commit. The initial findings and latest exchange on the reviewed revision travel as reference material. The new task runs checks and independent review locally. This action grants no push, merge or PR creation. A Slack reaction cannot submit it.
+Send `reviewTarget` and the request as `description` to `POST /api/v1/task-plans` with the host ID. The host supplies the checkout and returns a `review-edits` action. Previewing has no side effects. The client submits the action unchanged in a command envelope when the operator requests local edits. The host rechecks the card version, workspace and open PR head, then queues a task in a detached copy at that commit. The initial findings and latest exchange on the reviewed revision travel as reference material. The new task runs checks and independent review locally.
+
+With `review-edit-push`, a direct review reply such as `ok make the edits` authorizes the client to add `pushReviewedHead` with the displayed commit to that action or a project review follow-up. The host records the exact PR branch and commit in the command receipt. It pushes the verified tree once, provided the repository, branch and head still match. A verified local edit can also receive `workg push tasks/EDIT_ID`. A Slack reaction, saved instruction or worker report cannot grant a push. Approval, merge and PR creation remain separate.
 
 Each task created from a review exposes `task.editSource.issueId` and `task.editSource.headSha`. Clients can navigate between an open review and its edits without parsing titles. The read-only diff endpoint still verifies the saved proof for an archived task. Archiving disables delivery.
 

@@ -414,7 +414,9 @@ async function main(): Promise<void> {
     throw Error("Registry changed during startup");
   view.init();
   if (active && !reviewSession && !registry.get(TASKS))
-    view.tasks = new Tasks(journal, registry, triage, pullRequests);
+    view.tasks = new Tasks(journal, registry, triage, pullRequests, (id) =>
+      commands.evaluateEditPush(id),
+    );
   if (active && !reviewSession) {
     view.worktrees = new Worktrees(view, () =>
       transportV1.change({ topic: "work" }),
