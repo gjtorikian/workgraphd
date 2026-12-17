@@ -27,6 +27,7 @@ import { runImport, type IngestDeps } from "../imports.ts";
 import {
   mergeGithubPullRequest,
   fetchGithubPullRequest,
+  githubIssueContext,
   headFor,
 } from "../github.ts";
 import type { RunManager } from "../runs.ts";
@@ -237,8 +238,13 @@ export class Commands {
           const run = a as RunAction;
           if (!this.view.tasks)
             throw new HttpError(403, "Host tasks unavailable.");
-          if (p === TASKS) this.view.tasks.submit(run, receipt);
-          else {
+          if (p === TASKS) {
+            const issueContext = await githubIssueContext(
+              run.description,
+              process.cwd(),
+            );
+            this.view.tasks.submit(run, receipt, { issueContext });
+          } else {
             const check = () => {
               const fresh = bind(this.view.registry, {
                 ...run,
@@ -456,8 +462,8 @@ export class Commands {
       r.results.push({ projectId: p, issueId, outcome });
     const saved = v.registry.getCheck(p);
     if (k === "create") {
-      const description = a.description!.trim(),
-        title = issueTitle(undefined, description);
+      const request = a.description!.trim(),
+        title = issueTitle(undefined, request);
       if (!title) throw new HttpError(400, "Empty description");
       const check = await checkForReady(
         entry,
@@ -466,6 +472,10 @@ export class Commands {
         undefined,
         "create",
       );
+      const issueContext = await githubIssueContext(request, cwd);
+      const description = issueContext
+        ? request + "\n\n" + issueContext
+        : request;
       const chance = (
         await triage.chances([
           { key: "new", repo: entry.name, title, description },

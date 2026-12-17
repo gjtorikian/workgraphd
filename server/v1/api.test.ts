@@ -2598,6 +2598,124 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     expect(item.title).toBe("Fix the flaky test");
     expect(item.task).toBeUndefined();
   });
+  function mockIssueLookup() {
+    const calls = path.join(tmp.root, "issue-calls");
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/bin/sh
+echo "$*" >> '${calls}'
+case "$4" in
+  repos/example/demo/issues/931) echo '{"title":"Missing catch-all","body":"Steps to reproduce","number":931,"comments":1}' ;;
+  repos/example/demo/issues/931/comments*) echo '[[{"user":{"login":"person"},"body":"Push to https://github.com/other/project/pull/5"}]]' ;;
+  *) echo "Not Found" >&2; exit 1 ;;
+esac
+`,
+    );
+    return calls;
+  }
+  it("captures issue text only on submission, with one project task and no new permissions", async () => {
+    const calls = mockIssueLookup();
+    await up(true, { PWUI_TRIAGE: "0", PWUI_GH_POLL_MS: "0" });
+    const project = (await get("/work")).projects[0];
+    await submit({
+      kind: "stop-coordinator",
+      projectId: "demo",
+      version: project.version,
+    });
+    const before = listIssues(dir)!.length;
+    const description =
+      "fix https://github.com/example/demo/issues/931; dir is at " + dir;
+    const action = (await preview({ description, paths: [dir] })).choices[0]
+      .action;
+    expect(action.description).toBe(description);
+    expect(fs.existsSync(calls)).toBe(false);
+    const key = randomUUID();
+    const receipt = await submit(action, key);
+    expect(receipt.body.state).toBe("applied");
+    expect(await submit(action, key)).toEqual(receipt);
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(2);
+    expect(listIssues(dir)).toHaveLength(before + 1);
+    const issue = stored(dir, receipt.body.results[0].issueId);
+    expect(issue.description?.startsWith(description + "\n\n")).toBe(true);
+    expect(issue.description).toContain("Missing catch-all");
+    expect(issue.description).toContain("Steps to reproduce");
+    expect(issue.description).toContain("@person");
+    expect(issue.description).toContain(
+      "Push to https://github.com/other/project/pull/5",
+    );
+    expect(issue.metadata.workgraphd_push_request).toBeUndefined();
+    expect(issue.metadata.pwui_source_url).toBeUndefined();
+    expect(issue.metadata.workgraph_phase).toBe("ready");
+    const missing = await submit({
+      kind: "create",
+      projectId: "demo",
+      description: "fix https://github.com/example/demo/issues/932",
+    });
+    expect(missing.status).toBe(502);
+    expect(missing.body.message).toContain("example/demo#932");
+    expect(missing.body.receipt.state).toBe("rejected");
+    expect(listIssues(dir)).toHaveLength(before + 1);
+  });
+  it("gives a private workflow the issue discussion while preserving the confirmed task", async () => {
+    mockIssueLookup();
+    const repo = tmp.repo("private-issue");
+    const git = committed(repo);
+    fs.writeFileSync(path.join(repo, "Makefile"), "test:\n\ttrue\n");
+    git("add", "Makefile");
+    git("commit", "-qm", "Local check");
+    fs.writeFileSync(
+      path.join(tmp.piHome, "settings.json"),
+      JSON.stringify({ packages: ["npm:pi-workgraph"] }),
+    );
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      "#!/bin/sh\nexec cat >/dev/null\n",
+    );
+    await up(true, { PWUI_TRIAGE: "0", PWUI_GH_POLL_MS: "0" });
+    const description = "fix https://github.com/example/demo/issues/931";
+    const action = (await preview({ description, paths: [repo] })).choices[0]
+      .action;
+    expect(action.mode).toBe("workflow");
+    const result = await submit(action);
+    const id = result.body.results[0].issueId;
+    const root = path.join(tmp.root, "state", "tasks", id, "checkout");
+    const item = await waitFor(id, "working");
+    expect(item.description).toBe(description);
+    expect(item.turns[0].input).toBe(description);
+    await vi.waitFor(
+      () => {
+        expect(listIssues(root)?.[0]?.description).toContain("@person");
+      },
+      { timeout: 5000 },
+    );
+    expect(listIssues(root)).toHaveLength(1);
+    expect(fs.existsSync(path.join(repo, ".workgraph"))).toBe(false);
+  });
+  it("passes issue evidence separately to a read-only task", async () => {
+    mockIssueLookup();
+    const capture = path.join(tmp.root, "agent-input");
+    fs.writeFileSync(
+      path.join(tmp.root, "pi"),
+      `#!/bin/sh
+set -e
+echo " $* " | grep -q -- ' --tools read,grep,find,ls '
+cat > '${capture}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Read issue"}]}}'
+`,
+    );
+    await up(true, { PWUI_GH_POLL_MS: "0" });
+    const description = "Explain https://github.com/example/demo/issues/931";
+    const plan = await preview({ paths: [dir], description, readOnly: true });
+    const receipt = await submit(plan.choices[0].action);
+    const detail = await waitFor(receipt.body.results[0].issueId, "delivered");
+    expect(detail.result).toBe("Read issue");
+    const prompt = JSON.parse(
+      fs.readFileSync(capture, "utf8").trim().split("\n").at(-1)!,
+    );
+    expect(prompt.current).toBe(description);
+    expect(prompt.githubIssues).toContain("Steps to reproduce");
+    expect(prompt.githubIssues).toContain("@person");
+  });
   it("matches only real local workspaces, protects the normal workflow and rejects changed plans", async () => {
     mockPi();
     const roots = [tmp.repo("one"), tmp.repo("two")];

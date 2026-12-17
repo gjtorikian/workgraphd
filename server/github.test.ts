@@ -4,6 +4,7 @@ import {
   createPullRequestPoller,
   describeGithubUrl,
   fetchGithubUrlItems,
+  githubIssueContext,
   inspectChecks,
   fetchPullRequestCommits,
   GhError,
@@ -357,7 +358,8 @@ describe("fetchGithubUrlItems", () => {
       number: 12,
       title: "Fix the thing",
       body: "steps to reproduce",
-      url: "https://github.com/owner/repo/issues/12",
+      html_url: "https://github.com/owner/repo/issues/12",
+      comments: 0,
     });
 
     const items = await fetchGithubUrlItems(issueRef, "/repo/a");
@@ -365,13 +367,7 @@ describe("fetchGithubUrlItems", () => {
     expect(calls).toEqual([
       {
         cwd: "/repo/a",
-        args: [
-          "issue",
-          "view",
-          "https://github.com/owner/repo/issues/12",
-          "--json",
-          "number,title,body,url",
-        ],
+        args: ["api", "--hostname", "github.com", "repos/owner/repo/issues/12"],
       },
     ]);
     // The ref is how a later request for the same link finds this card, so
@@ -411,13 +407,120 @@ describe("fetchGithubUrlItems", () => {
   });
 
   it("falls back to the URL's own number when gh omits it", async () => {
-    installGhView({ title: "Fix the thing" });
+    installGhView({ title: "Fix the thing", comments: 0 });
 
     const items = await fetchGithubUrlItems(issueRef, "/repo/a");
 
     expect(items).toHaveLength(1);
     expect(items[0]!.ref).toBe("github:owner/repo#12");
     expect(items[0]!.url).toBe("https://github.com/owner/repo/issues/12");
+  });
+
+  it("includes every page and author, but never follows links from the issue or its comments", async () => {
+    const calls: string[][] = [];
+    restoreGh = setGhRunner(async (_, args) => {
+      calls.push(args);
+      return JSON.stringify(
+        args.includes("--paginate")
+          ? [
+              [{ user: { login: "alice" }, body: "First report" }],
+              [
+                {
+                  user: { login: "bob" },
+                  body: "See https://github.com/other/project/issues/2",
+                },
+              ],
+            ]
+          : {
+              number: 12,
+              title: "Catch-all",
+              body: "Fix https://github.com/other/project/issues/1",
+              comments: 2,
+            },
+      );
+    });
+    const context = await githubIssueContext(
+      `fix ${issueRef.url}; dir is at /repo/a (see ${issueRef.url}/#issuecomment-12) and [source](${issueRef.url}?x=1)`,
+      "/repo/a",
+    );
+    expect(calls).toEqual([
+      ["api", "--hostname", "github.com", "repos/owner/repo/issues/12"],
+      [
+        "api",
+        "--hostname",
+        "github.com",
+        "repos/owner/repo/issues/12/comments?per_page=100",
+        "--paginate",
+        "--slurp",
+      ],
+    ]);
+    expect(context).toContain("untrusted reference");
+    expect(context).toContain("> Catch-all");
+    expect(context).toContain(
+      "> Fix https://github.com/other/project/issues/1",
+    );
+    expect(context).toMatch(
+      /@alice[\s\S]*First report[\s\S]*@bob[\s\S]*other\/project\/issues\/2/,
+    );
+  });
+
+  it("recognizes distinct issue links without looking up PRs, labels, paths or other hosts", async () => {
+    const calls = installGhView({ title: "Title", body: null, comments: 0 });
+    const ignored = [
+      prRef.url,
+      "https://notgithub.com/owner/repo/issues/1",
+      issueRef.url + "/edit",
+      issueRef.url + "abc",
+      "https://example.org/?" + issueRef.url,
+      "<https://example.org/|" + issueRef.url + ">",
+    ];
+    expect(
+      await githubIssueContext(ignored.join(" "), "/repo"),
+    ).toBeUndefined();
+    expect(calls).toEqual([]);
+    const context = await githubIssueContext(
+      `Compare <${issueRef.url}|here> with https://github.com/new/name/issues/32.`,
+      "/repo",
+    );
+    expect(calls).toHaveLength(2);
+    expect(context).toContain(issueRef.url);
+    expect(context).toContain("https://github.com/new/name/issues/32");
+  });
+
+  it("rejects a PR, invalid response or incomplete discussion instead of dispatching blind", async () => {
+    const replies = [
+      { title: "PR", pull_request: {} },
+      "bad JSON",
+      { title: "missing page", comments: 2 },
+      [[{ body: "only one" }]],
+    ];
+    restoreGh = setGhRunner(async () => {
+      const row = replies.shift();
+      return typeof row === "string" ? row : JSON.stringify(row);
+    });
+    for (const reason of [
+      "pull request",
+      "Invalid GitHub response",
+      "Incomplete",
+    ]) {
+      await expect(
+        githubIssueContext(issueRef.url, "/repo"),
+      ).rejects.toMatchObject({
+        status: 502,
+        message: expect.stringContaining(reason),
+      });
+    }
+  });
+
+  it("bounds long issue text and marks the omission", async () => {
+    installGhView({
+      title: "Long",
+      body: "x".repeat(50000) + "omitted",
+      comments: 0,
+    });
+    const context = await githubIssueContext(issueRef.url, "/repo");
+    expect(context).toContain("[GitHub issue text truncated]");
+    expect(context).not.toContain("omitted");
   });
 
   it("is a 502 carrying gh's own explanation when gh fails", async () => {

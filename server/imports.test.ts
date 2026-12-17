@@ -653,7 +653,8 @@ describe("runImport: force", () => {
         number: 12,
         title: "fix login",
         body: null,
-        url: ISSUE_URL,
+        comments: 0,
+        html_url: ISSUE_URL,
       }),
     );
     try {
@@ -690,8 +691,7 @@ describe("runImport: several links at once", () => {
     const calls: string[][] = [];
     const restore = setGhRunner(async (_cwd, args) => {
       calls.push(args);
-      const url = args[2]!;
-      const number = Number(url.split("/").pop());
+      const number = Number(args[3]!.split("/").pop());
       if (missing.includes(number)) {
         throw Object.assign(new Error("gh issue view failed"), {
           stderr: "GraphQL: Could not resolve to an Issue",
@@ -701,7 +701,8 @@ describe("runImport: several links at once", () => {
         number,
         title: `issue ${number}`,
         body: null,
-        url,
+        html_url: issue(number),
+        comments: 0,
       });
     });
     restores.push(() => setGhRunner(restore));

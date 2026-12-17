@@ -91,6 +91,8 @@ type EditSource = {
   findings: string;
 };
 type Task = {
+  // Freeze the discussion separately from the confirmed workspace and request.
+  issueContext?: string;
   edits?: EditSource;
   id: string;
   plan: RunAction;
@@ -1070,11 +1072,13 @@ export class Tasks {
     action: RunAction | Control,
     r: Receipt,
     {
+      issueContext,
       review,
       freshHead,
       edits,
       changedPaths,
     }: {
+      issueContext?: string;
       review?: Task["review"];
       freshHead?: string;
       edits?: EditSource;
@@ -1089,6 +1093,7 @@ export class Tasks {
       t = {
         id: taskId(),
         plan: action,
+        issueContext,
         review,
         edits,
         state: "queued",
@@ -1301,7 +1306,10 @@ export class Tasks {
       const result = await runPrivate({
         id: t.id,
         plan: t.plan,
-        input: latest(t).input,
+        input:
+          !t.local && t.issueContext
+            ? latest(t).input + "\n\n" + t.issueContext
+            : latest(t).input,
         commandId: latest(t).run,
         checkCommand: t.checkCommand,
         reviewEdits: t.edits,
@@ -1447,6 +1455,7 @@ export class Tasks {
       headSha: t.review?.headSha,
       reviewContext: snapshot,
       request: t.plan.description,
+      githubIssues: t.issueContext,
       prerequisites: deps.map((d) => ({
         id: d.id,
         result: latest(d).output?.slice(0, 6000),
