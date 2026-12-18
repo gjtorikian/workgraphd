@@ -666,8 +666,8 @@ components:
             queueReason: { type: string }
             editSource:
               type: object
-              description: Private review task and reviewed PR commit that originated this local edit.
-              required: [issueId, headSha]
+              description: PR commit that this local edit started from, and the private review task that originated it. A direct request to change a PR has no review task and no issueId.
+              required: [headSha]
               properties:
                 issueId: { $ref: '#/components/schemas/Id' }
                 headSha: { $ref: '#/components/schemas/Sha' }

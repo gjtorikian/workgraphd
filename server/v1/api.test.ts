@@ -1945,6 +1945,157 @@ console.log(JSON.stringify({html_url:"https://github.com/example/demo/pull/7",he
     },
   );
 
+  it(
+    "starts a direct PR task from the PR head and pushes the verified tree to the PR branch",
+    {
+      timeout: 30_000,
+    },
+    async () => {
+      const { git, bare, change, calls } = await result(false, true);
+      const url = "https://github.com/example/demo/pull/7";
+      const head = git("rev-parse", "HEAD");
+      const state = path.join(tmp.root, "state");
+      const route = "/projects/tasks/issues/";
+      const env = {
+        GIT_ALLOW_PROTOCOL: "file",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+      // An unsubscribed checkout of the same repository. It sits on a feature
+      // branch, one commit away from the PR head.
+      const other = path.join(tmp.root, "other");
+      execFileSync("git", ["clone", "-q", dir, other]);
+      const local = (...args: string[]) =>
+        execFileSync("git", ["-C", other, ...args], {
+          env: { ...process.env, ...env },
+          encoding: "utf8",
+        }).trimEnd();
+      local(
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/example/demo.git",
+      );
+      local("config", "user.name", "Example");
+      local("config", "user.email", "dev@example.com");
+      local("checkout", "-q", "-b", "feature");
+      fs.writeFileSync(path.join(other, "feature.txt"), "not in the PR\n");
+      local("add", "feature.txt");
+      local("commit", "-qm", "Feature work");
+      const feature = local("rev-parse", "HEAD");
+      expect(feature).not.toBe(head);
+
+      const description = "fix the lint errors on " + url;
+      const preview = async (text: string) =>
+        (
+          (await fetch(base + "/task-plans", {
+            headers,
+            method: "POST",
+            body: JSON.stringify({ hostId, description: text, paths: [other] }),
+          }).then((r) => r.json())) as any
+        ).choices[0];
+      // A link that is a reference only keeps the usual base.
+      for (const text of [
+        "fix the same bug as " + url + " in the parser",
+        "add a test like the one from " + url,
+      ])
+        expect((await preview(text)).label).toContain(
+          "feature @ " + feature.slice(0, 8),
+        );
+      for (const text of [
+        "fix lint/CI issues here " + url,
+        "fix the lint and format errors on " + url,
+        "address the review comments on " + url,
+        "get " + url + " green",
+      ])
+        expect((await preview(text)).label).toBe(
+          "One-off workflow · head of PR #7 · review locally · push to the PR by request",
+        );
+      const { action } = await preview(description);
+      expect(action.baseCommit).toBe(feature);
+
+      // The host cannot push to a fork, and a fork can hold code from any person.
+      const overrides = path.join(tmp.root, "head.json");
+      fs.writeFileSync(
+        overrides,
+        JSON.stringify({ headRepositoryOwner: { login: "stranger" } }),
+      );
+      const fork = await submit(action);
+      expect(fork.status).toBe(409);
+      expect(fork.body.summary ?? JSON.stringify(fork.body)).toContain("fork");
+      fs.rmSync(overrides);
+
+      const start = await submit(action);
+      expect(start.status, JSON.stringify(start.body)).toBe(200);
+      expect(start.body.summary).toContain(
+        "from the head of " + url + " at " + head.slice(0, 8),
+      );
+      const id = start.body.results[0].issueId;
+      await vi.waitFor(
+        async () =>
+          expect((await get(route + id)).issue.task.state).toBe("decision"),
+        { timeout: 5000 },
+      );
+      const waiting = await get(route + id);
+      expect(waiting.issue.task.editSource).toEqual({ headSha: head });
+      expect(waiting.issue.pullRequest.url).toBe(url);
+      expect(waiting.issue.actions).not.toContain("deliver");
+      // The private checkout is at the PR head. The operator's checkout did
+      // not move.
+      expect(
+        execFileSync("git", ["-C", waiting.workspace, "rev-parse", "HEAD"], {
+          encoding: "utf8",
+        }).trim(),
+      ).toBe(head);
+      expect(local("rev-parse", "HEAD")).toBe(feature);
+      expect(local("symbolic-ref", "--short", "HEAD")).toBe("feature");
+      // `auto` asks for the tests of a review edit. This task has a draft.
+      expect(
+        (
+          await submit({
+            kind: "answer",
+            target: waiting.issue.target,
+            decisionId: waiting.issue.attention.decisionId,
+            instructions: "/check auto",
+          })
+        ).status,
+      ).toBe(400);
+      expect(calls()).toEqual([]);
+
+      await stop();
+      // Stand in for the offline worker with a saved, passing proof.
+      const cwd = path.join(state, "tasks", id, "checkout");
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.cpSync(dir, cwd, { recursive: true });
+      const journal = new Journal(path.join(state, "state.db"), () => {});
+      journal.db
+        .prepare(
+          "UPDATE host_tasks SET body=json_set(body, '$.state','verified','$.local.issueId',?) WHERE id=?",
+        )
+        .run(change, id);
+      journal.close();
+      await up(true, env);
+      const { issue } = await get(route + id);
+      const push = {
+        kind: "follow-up",
+        target: issue.target,
+        instructions: "push",
+      };
+      const pushed = await submit(push);
+      expect(pushed.status, JSON.stringify(pushed.body)).toBe(200);
+      expect((await get(route + id)).issue.task.state).toBe("delivered");
+      expect(git("--git-dir=" + bare, "show", "pr-7:notes.txt")).toBe(
+        "reviewed",
+      );
+      expect(git("--git-dir=" + bare, "rev-parse", "pr-7^")).toBe(head);
+      expect(git("--git-dir=" + bare, "log", "-1", "--format=%s", "pr-7")).toBe(
+        "Fix the lint errors on #7",
+      );
+      expect(calls()).toEqual(["ls-remote", "push"]);
+      expect(local("rev-parse", "HEAD")).toBe(feature);
+    },
+  );
+
   it("shows only the verified diff of an archived task and keeps delivery disabled", async () => {
     const { git, change, calls } = await result();
     const baseCommit = git("rev-parse", "HEAD");
@@ -3030,7 +3181,8 @@ esac
       return waitFor(receipt.body.results[0].issueId, "decision");
     };
 
-    const task = await start("fix the CI failures on " + pull);
+    // The link is a reference here, so the task keeps the checkout's commit.
+    const task = await start("fix the CI failures, see " + pull);
     expect(task.issue.attention.summary).toContain(
       "No check detected for app. Draft from your request: tools/links (ci:lint).",
     );
@@ -3069,6 +3221,103 @@ esac
     ).toEqual([
       "pr view " + pull + " --json url,changedFiles,files,statusCheckRollup",
     ]);
+  });
+  it("fetches a missing PR head into the private clone and drafts the check from the PR's code", async () => {
+    const env = {
+      GIT_ALLOW_PROTOCOL: "file",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const run = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...args], {
+        env: { ...process.env, ...env },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trimEnd();
+    // The operator's checkout has only the base commit.
+    const checkout = path.join(tmp.root, "app");
+    const git = committed(checkout);
+    git("remote", "add", "origin", "https://github.com/example/app.git");
+    const baseCommit = git("rev-parse", "HEAD");
+    // GitHub has the PR head. It adds a package with a lint script.
+    const bare = path.join(tmp.root, "github.git");
+    git("init", "--bare", "-q", bare);
+    git("push", "-q", bare, "main");
+    const author = path.join(tmp.root, "author");
+    execFileSync("git", ["clone", "-q", bare, author], {
+      env: { ...process.env, ...env },
+    });
+    run(author, "config", "user.name", "Example");
+    run(author, "config", "user.email", "dev@example.com");
+    const links = path.join(author, "tools", "links");
+    fs.mkdirSync(links, { recursive: true });
+    fs.writeFileSync(
+      path.join(links, "package.json"),
+      JSON.stringify({ name: "links", scripts: { "ci:lint": "eslint ." } }),
+    );
+    fs.writeFileSync(path.join(links, "package-lock.json"), "{}");
+    run(author, "add", "tools");
+    run(author, "commit", "-qm", "Add a package");
+    const head = run(author, "rev-parse", "HEAD");
+    run(author, "push", "-q", "origin", "HEAD:refs/pull/7/head");
+    expect(() => git("cat-file", "-e", head + "^{commit}")).toThrow();
+
+    const pull = "https://github.com/example/app/pull/7";
+    const log = path.join(tmp.root, "operations");
+    const binary = execFileSync("sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).trim();
+    fs.writeFileSync(
+      path.join(tmp.root, "git"),
+      `#!/usr/bin/env node
+const fs=require('fs'), cp=require('child_process');
+let args=process.argv.slice(2);
+if(args.includes("fetch")){
+  fs.appendFileSync(${JSON.stringify(log)},"fetch "+args.at(-1)+"\\n");
+  args=args.map(x=>x==="https://github.com/example/app.git"?${JSON.stringify(bare)}:x);
+}
+process.exit(cp.spawnSync(${JSON.stringify(binary)},args,{stdio:"inherit"}).status??1);
+`,
+      { mode: 0o700 },
+    );
+    const pr = JSON.stringify({
+      url: pull,
+      state: "OPEN",
+      headRefOid: head,
+      headRefName: "fix-links",
+      headRepository: { name: "app" },
+      headRepositoryOwner: { login: "example" },
+      changedFiles: 1,
+      files: [{ path: "tools/links/src/index.js" }],
+      statusCheckRollup: [],
+    });
+    fs.writeFileSync(
+      path.join(tmp.root, "gh"),
+      `#!/bin/sh
+case "$1 $2 $3" in
+  "pr view ${pull}") echo '${pr}' ;;
+  *) echo "Not Found" >&2; exit 1 ;;
+esac
+`,
+    );
+    await up(true, { PWUI_GH_POLL_MS: "0", ...env });
+    const plan = await preview({
+      paths: [checkout],
+      description: "fix the lint errors on " + pull,
+    });
+    const receipt = await submit(plan.choices[0].action);
+    expect(receipt.status, JSON.stringify(receipt.body)).toBe(200);
+    const task = await waitFor(receipt.body.results[0].issueId, "decision");
+    // The package exists only at the PR head, so the draft proves the base.
+    expect(task.issue.attention.suggestedAnswer).toBe(
+      "/check (cd tools/links && (test -f node_modules/.package-lock.json || npm ci) && npm run ci:lint)",
+    );
+    expect(run(task.workspace, "rev-parse", "HEAD")).toBe(head);
+    expect(run(task.workspace, "remote")).toBe("");
+    expect(fs.readFileSync(log, "utf8")).toBe("fetch refs/pull/7/head\n");
+    // The fetch went to the private clone. The checkout is as it was.
+    expect(git("rev-parse", "HEAD")).toBe(baseCommit);
+    expect(() => git("cat-file", "-e", head + "^{commit}")).toThrow();
   });
   it("halts attempts and keeps interrupted work from replaying", async () => {
     mockPi();

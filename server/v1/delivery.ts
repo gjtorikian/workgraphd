@@ -46,6 +46,8 @@ export type DeliverySource = {
   target: Target;
   repo?: string;
   branch?: string;
+  /** The subject of the commit for a push to an existing PR. */
+  title?: string;
 };
 export type Deliver = {
   kind: "deliver";

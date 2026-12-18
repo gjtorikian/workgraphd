@@ -11,6 +11,7 @@ import {
   reviewSource,
   headFor,
   inspectChecks,
+  openPullFiles,
   pullEvidence,
 } from "../github.ts";
 import { pullLinks } from "./slackReview.ts";
@@ -46,6 +47,7 @@ import {
   type LocalResult,
 } from "./privateWorkflow.ts";
 import {
+  destination,
   publish,
   resultDiff,
   type Deliver,
@@ -92,13 +94,15 @@ type Turn = {
 };
 // Frozen at confirmation. A later reply, archive or re-review on the source
 // card cannot change the task or the evidence used for its initial plan.
+// An edit with no `issueId` came from a direct request to change the PR. It
+// has no review and no findings. The host fetches its head when necessary.
 type EditSource = {
-  issueId: string;
+  issueId?: string;
   url: string;
   headSha: string;
   changedPaths?: string[];
   subscription?: string;
-  findings: string;
+  findings?: string;
 };
 type Task = {
   // Freeze the discussion separately from the confirmed workspace and request.
@@ -551,7 +555,7 @@ export class Tasks {
         paths: t.plan.paths,
         reviewContext: t.review?.context,
         editSource: t.edits && {
-          issueId: t.edits.issueId,
+          ...(t.edits.issueId ? { issueId: t.edits.issueId } : {}),
           headSha: t.edits.headSha,
         },
         after: t.plan.after ?? [],
@@ -786,6 +790,19 @@ export class Tasks {
       target: this.card(t).target,
       repo: t.plan.githubRepository,
       branch: t.plan.baseBranch,
+      // A direct PR task has no review. Name its commit after the request.
+      ...(t.edits && !t.edits.issueId
+        ? {
+            title: clean(
+              t.plan.description
+                .replace(t.edits.url, "#" + t.edits.url.split("/").at(-1))
+                .replace(/\s+/g, " ")
+                .trim()
+                .replace(/^./, (c) => c.toUpperCase()),
+              180,
+            ),
+          }
+        : {}),
     };
   }
   async deliver(a: Deliver, r: Receipt, external: () => void) {
@@ -892,6 +909,76 @@ export class Tasks {
       ),
     };
   }
+  // The plan for a direct request to change a PR. The operator selected the
+  // checkout. The commit and the destination come from the PR, so the branch
+  // that the checkout has now does not matter. The head commit can be absent
+  // from the checkout: the host fetches it into the private clone.
+  private pullPlan(
+    root: string,
+    source: EditSource,
+    description: string,
+  ): RunAction {
+    const base = bind(this.registry, {
+      description,
+      paths: [root],
+      readOnly: true,
+    });
+    if (
+      repository(root)?.toLowerCase() !==
+        parsePullRequestUrl(source.url)?.repository.toLowerCase() ||
+      this.registry.list().some((e) => e.path === root)
+    )
+      throw new HttpError(409, "Workspace changed. Preview a new task.");
+    return {
+      kind: "run",
+      description,
+      mode: "workflow",
+      paths: base.paths,
+      baseCommit: source.headSha,
+      workspaceVersion: hash(
+        "pull-fix",
+        base.workspaceVersion,
+        source.url,
+        source.headSha,
+      ),
+    };
+  }
+  // Start a task from the head of the PR that the request names. The plan
+  // that the operator confirmed pins the checkout. The host reads the PR
+  // now, so the task gets the head at the time of submission.
+  async startPullFix(
+    run: RunAction,
+    url: string,
+    r: Receipt,
+    issueContext?: string,
+  ) {
+    this.validate(run);
+    const root = run.paths[0]!;
+    const pr = await openPullFiles(process.env.WORKGRAPHD_STATE_DIR!, url);
+    // The task runs the PR's code on this host. A fork can hold code from
+    // any person, and the host cannot push to a fork.
+    if (pr.headRepository.toLowerCase() !== repository(root)?.toLowerCase())
+      throw new HttpError(
+        409,
+        "This PR comes from a fork. Review it first, or check out its branch and start the task there. Nothing queued.",
+      );
+    this.validate(run);
+    const source: EditSource = {
+      url: pr.url,
+      headSha: pr.headSha,
+      changedPaths: pr.changedPaths,
+    };
+    this.submit(this.pullPlan(root, source, run.description), r, {
+      issueContext,
+      edits: source,
+    });
+    r.summary =
+      "Task queued from the head of " +
+      pr.url +
+      " at " +
+      pr.headSha.slice(0, 8) +
+      ". After checks and independent review, push with workg push.";
+  }
 
   private editsFor(target: Target, instructions: string) {
     if (target.projectId !== TASKS)
@@ -992,7 +1079,8 @@ export class Tasks {
     // checkout even if it already reached a decision while the UI refreshed.
     const existing = this.all().find(
       (t) =>
-        t.edits?.issueId === source.issueId &&
+        t.edits !== undefined &&
+        t.edits.issueId === source.issueId &&
         t.plan.workspaceVersion === plan.workspaceVersion &&
         (t.plan.description === plan.description ||
           (t.edits.findings === source.findings &&
@@ -1044,7 +1132,9 @@ export class Tasks {
     // A queued review may have lost its named checkout. Existing patch-only
     // conversations never gain local tools via a subsequent follow-up.
     const fresh = edits
-      ? this.editPlan(edits, plan.description)
+      ? edits.issueId
+        ? this.editPlan(edits, plan.description)
+        : this.pullPlan(plan.paths[0]!, edits, plan.description)
       : review && plan.paths.length
         ? {
             ...reviewPlan(this.registry, review.url, review.subscription),
@@ -1152,7 +1242,7 @@ export class Tasks {
     const t = this.get(action.target.issueId);
     if (
       action.kind === "answer" &&
-      t.edits &&
+      t.edits?.issueId &&
       t.needsCheck &&
       /^\/check[ \t]+auto$/.test(action.instructions?.trim() ?? "")
     ) {
@@ -1306,13 +1396,18 @@ export class Tasks {
           action.kind === "resume" ? latest(t).input : action.instructions!;
         if (action.kind === "answer" && t.needsCheck) {
           const command = /^\/check[ \t]+(.+)$/.exec(input.trim())?.[1];
-          if (command === "auto" && t.edits) {
+          if (command === "auto" && t.edits?.issueId) {
             if (!changedPaths)
               throw new HttpError(409, "Refresh this check request.");
             t.edits.changedPaths = changedPaths;
           } else {
             const parsed = cleanCheck({ command });
-            if ("problem" in parsed || !parsed.check)
+            // `auto` is not a shell command. A direct PR task has a draft.
+            if (
+              "problem" in parsed ||
+              !parsed.check ||
+              (command === "auto" && t.edits)
+            )
               throw new HttpError(
                 400,
                 "Use /check followed by one verification command on a single line.",
@@ -1492,10 +1587,14 @@ export class Tasks {
             : latest(t).input,
         commandId: latest(t).run,
         checkCommand: t.checkCommand,
-        reviewEdits: t.edits,
+        reviewEdits: t.edits && {
+          changedPaths: t.edits.changedPaths,
+          direct: !t.edits.issueId,
+        },
+        fetch: this.pullFetch(t),
         evidence: () => this.draftEvidence(t),
         local: t.local,
-        prerequisites: t.edits
+        prerequisites: t.edits?.issueId
           ? [{ id: t.edits.issueId, result: t.edits.findings }]
           : deps.map((d) => ({
               id: d.id,
@@ -1542,12 +1641,23 @@ export class Tasks {
   private async draftEvidence(t: Task) {
     const links = pullLinks(t.plan.description);
     const ref = links.length === 1 ? parsePullRequestUrl(links[0]!) : null;
-    if (
-      !ref ||
-      ref.repository.toLowerCase() !== t.plan.githubRepository?.toLowerCase()
-    )
-      return;
+    // The plan of an edit names no repository. Its checkout does.
+    const repo =
+      t.plan.githubRepository ??
+      (t.edits ? repository(t.plan.paths[0]!) : undefined);
+    if (!ref || ref.repository.toLowerCase() !== repo?.toLowerCase()) return;
     return pullEvidence(process.env.WORKGRAPHD_STATE_DIR!, ref.url);
+  }
+  // Where to get the head commit of a direct PR task when the checkout does
+  // not have it. Use only the checkout's own GitHub remote.
+  private pullFetch(t: Task) {
+    if (!t.edits || t.edits.issueId) return;
+    const root = t.plan.paths[0]!;
+    const { remote } = destination({ source: root, repo: repository(root) });
+    return {
+      remote,
+      ref: "refs/pull/" + t.edits.url.split("/").at(-1) + "/head",
+    };
   }
   private async fetchContext(t: Task, deps: Task[], checksUrl?: string) {
     try {

@@ -271,25 +271,28 @@ function directPull(description: string) {
     .replace(/^--cwd(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+/, "")
     .replace(/^(?:(?:can|could|would) you |please )+/i, "");
   const rest = request.replace(links[0]!, "<PR>");
+  if (!rest.includes("<PR>")) return;
+  // A request to change the PR names it as the place of the work: the PR is
+  // the object of the verb, or it follows a word of place at the end of the
+  // request. A link in any other position is a reference only.
+  const edit =
+    /^(?:(?:get|make) <PR> (?:green|pass)|(?:fix|repair) <PR>|(?:fix|repair|resolve|address)\b[^<]{1,300}?\b(?:on|for|in|at|here)\s+<PR>)[.!]?$/i.test(
+      rest,
+    );
   // An incidental link must never redirect a task to a different project.
   if (
-    !rest.includes("<PR>") ||
+    !edit &&
     /\b(compare|contrast|across|between|versus|vs|both|and|with|differences?)\b/i.test(
       rest,
     )
   )
     return;
   const readOnly =
+    !edit &&
     /^(?:why|what|how|explain|diagnose|inspect|investigate|tell me why)\b/i.test(
       rest,
     );
-  if (
-    !readOnly &&
-    !/^(?:get <PR> green|fix (?:(?:ci|the build|the tests) (?:for|on) )?<PR>)[.!]?$/i.test(
-      rest,
-    )
-  )
-    return;
+  if (!readOnly && !edit) return;
   return {
     ...ref,
     readOnly,
@@ -305,6 +308,27 @@ export function failureQuestion(plan: RunAction) {
   const ref = directPull(plan.description);
   if (
     ref?.failure &&
+    repository(plan.paths[0]!)?.toLowerCase() === ref.repository.toLowerCase()
+  )
+    return ref.url;
+}
+
+// A request to change one PR, in a one-off checkout of the PR's repository.
+// Such a task starts from the PR head, not from the commit that the checkout
+// has now. No network access here: the host reads the head on submission.
+export function pullFix(plan: RunAction) {
+  // A task that waits for another task keeps the usual base.
+  if (
+    plan.mode !== "workflow" ||
+    plan.projectId ||
+    plan.paths.length !== 1 ||
+    plan.after?.length
+  )
+    return;
+  const ref = directPull(plan.description);
+  if (
+    ref &&
+    !ref.readOnly &&
     repository(plan.paths[0]!)?.toLowerCase() === ref.repository.toLowerCase()
   )
     return ref.url;
@@ -452,18 +476,23 @@ export async function planTasks(
 function proposal(registry: Registry, req: PlanRequest) {
   const action = bind(registry, req);
   const paths = action.paths;
+  const pull = pullFix(action);
   const label =
     action.mode === "workflow"
       ? action.projectId
         ? "Project workflow · review locally · PR by request"
-        : "One-off workflow · " +
-          (action.baseBranch ?? "detached HEAD") +
-          " @ " +
-          action.baseCommit!.slice(0, 8) +
-          " · review locally" +
-          (action.githubRepository && action.baseBranch
-            ? " · PR by request"
-            : "")
+        : pull
+          ? "One-off workflow · head of PR #" +
+            pull.split("/").at(-1) +
+            " · review locally · push to the PR by request"
+          : "One-off workflow · " +
+            (action.baseBranch ?? "detached HEAD") +
+            " @ " +
+            action.baseCommit!.slice(0, 8) +
+            " · review locally" +
+            (action.githubRepository && action.baseBranch
+              ? " · PR by request"
+              : "")
       : action.mode === "inspect"
         ? failureQuestion(action)
           ? "Read-only inspection · GitHub checks and failure excerpts"

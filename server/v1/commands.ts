@@ -34,7 +34,7 @@ import type { RunManager } from "../runs.ts";
 import type { Reviewer } from "../reviewer.ts";
 import { latestReviewNote } from "../reviewNotes.ts";
 import type { PrReviewStep } from "../../shared/steps.ts";
-import { bind, TASKS, type RunAction } from "./taskPlan.ts";
+import { bind, pullFix, TASKS, type RunAction } from "./taskPlan.ts";
 import { projectIdFor } from "../registry.ts";
 import { checkoutPath, register, unregister } from "./projects.ts";
 import { changeWorkspace } from "./workspaces.ts";
@@ -246,7 +246,16 @@ export class Commands {
               run.description,
               process.cwd(),
             );
-            this.view.tasks.submit(run, receipt, { issueContext });
+            // A request to change one PR starts from the PR head.
+            const pull = pullFix(run);
+            if (pull)
+              await this.view.tasks.startPullFix(
+                run,
+                pull,
+                receipt,
+                issueContext,
+              );
+            else this.view.tasks.submit(run, receipt, { issueContext });
           } else {
             const check = () => {
               const fresh = bind(this.view.registry, {

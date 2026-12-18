@@ -1330,6 +1330,11 @@ async function openPull(
     throw new HttpError(409, "Expected an open pull request");
   return found[0]!;
 }
+// The open PR with its head and its complete file list, for a task that
+// starts from that head.
+export async function openPullFiles(cwd: string, url: string) {
+  return openPull(cwd, url, "files");
+}
 export async function headFor(cwd: string, url: string) {
   return (await openPull(cwd, url)).headSha;
 }

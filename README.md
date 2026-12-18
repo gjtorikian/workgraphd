@@ -29,6 +29,8 @@ For a writable, unsubscribed Git checkout the plan pins the committed HEAD, curr
 
 The host can draft that command. A draft needs one PR link in the request, in the repository of the checkout. The words of the request select the kinds of check: format, lint, types, build and test. A request that refers to CI also uses the names of the failed checks on the PR. The PR file list selects the packages. The draft runs only script names from each package manifest, and it prefers a script that reports over a script that writes. The decision carries the draft as `suggestedAnswer`. The host applies a draft only when it arrives in an answer command. When the evidence is not sufficient, the host asks the plain question.
 
+A request to change one PR starts from the PR head. The request must name the PR as the place of the work, for example `fix the lint errors on PR_URL` or `get PR_URL green`. The checkout must be a one-off checkout of the PR's repository. The host reads the open PR on submission and pins its head commit. If the checkout does not have that commit, the host fetches `refs/pull/N/head` into the private clone only. The operator's checkout, branch and index do not change. The host refuses a PR from a fork, because the task runs the PR's code and the host cannot push to a fork. The result stays local until the operator sends `push`. That push obeys the rules for a review edit: the PR head must not move, and the branch must not be a base branch. A link in any other position is a reference only, and the task keeps the commit of the checkout.
+
 Scratch work, non-Git folders, comparisons and patch-only reviews use the existing single-agent paths.
 
 ### Review and delivery

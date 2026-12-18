@@ -212,8 +212,9 @@ async function reviewedCommit(
     {
       baseCommit: pin.headSha,
       tree,
-      title:
-        s.cwd !== s.source
+      title: s.title
+        ? s.title
+        : s.cwd !== s.source
           ? "Address review feedback on #" + pin.url.split("/").at(-1)
           : clean(s.issue.title, 180).replace(/\s+/g, " ").trim() ||
             "Update pull request",
