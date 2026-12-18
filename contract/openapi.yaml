@@ -689,6 +689,10 @@ components:
         summary: { type: string }
         decisionId: { $ref: '#/components/schemas/Id' }
         planId: { $ref: '#/components/schemas/Id' }
+        suggestedAnswer:
+          type: string
+          maxLength: 1100
+          description: A reply that the host drafted for this decision. A client can offer it for the operator to accept or edit. The host applies it only when it arrives in an answer command.
       if:
         properties:
           kind: { const: decision }

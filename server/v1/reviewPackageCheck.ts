@@ -53,11 +53,37 @@ async function nodePath(root: string) {
   return 'export PATH="$HOME/' + bin + ':$PATH" && ';
 }
 
+/** The scripts that prove a change in one package, in run order. Null when
+ * the package has no usable script. */
+export type PickScripts = (
+  manifest: unknown,
+  dir: string,
+) => readonly string[] | null;
+
+// A script name becomes a command argument. Permit plain names only.
+const SCRIPT = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$/;
+
+const testOnly: PickScripts = (manifest) =>
+  detectCheck({ files: new Set(), packageJson: manifest }) ? ["test"] : null;
+
 // Select the nearest package for every changed file, or ask for a check.
 // A passing test from just one side of a mixed PR is insufficient.
-export async function reviewPackageCheck(
+export function reviewPackageCheck(
   root: string,
   files: readonly string[],
+): Promise<DetectedCheck | null> {
+  return packageCheck(root, files, testOnly);
+}
+
+// Build one command that runs the picked scripts in every affected package.
+// `build` adds the Rush build of the dependencies. Tests and type checks
+// need it. A lint or a format check does not. The function form gives its
+// answer after every package has its scripts.
+export async function packageCheck(
+  root: string,
+  files: readonly string[],
+  pick: PickScripts,
+  { build = true }: { build?: boolean | (() => boolean) } = {},
 ): Promise<DetectedCheck | null> {
   try {
     if (!files.length || files.length > 200) return null;
@@ -116,7 +142,16 @@ export async function reviewPackageCheck(
       tests: string[] = [];
     for (const dir of [...packages].sort()) {
       const manifest = JSON.parse(await read(root, dir + "/package.json"));
-      if (!detectCheck({ files: new Set(), packageJson: manifest }))
+      const scripts = pick(manifest, dir);
+      if (
+        !scripts?.length ||
+        scripts.some(
+          (name) =>
+            !SCRIPT.test(name) ||
+            !Object.hasOwn(manifest?.scripts ?? {}, name) ||
+            typeof manifest.scripts[name] !== "string",
+        )
+      )
         return null;
       if (await exists(root, dir + "/package-lock.json")) {
         setup.push("(cd " + dir + " && npm ci)");
@@ -124,6 +159,7 @@ export async function reviewPackageCheck(
         // test, but avoid the worker pool for plain Jest scripts using it.
         // Never append flags to a compound script or override supplied flags.
         const serialJest =
+          scripts.includes("test") &&
           (manifest.devDependencies?.["mock-fs"] ||
             manifest.dependencies?.["mock-fs"]) &&
           typeof manifest.scripts?.test === "string" &&
@@ -135,8 +171,14 @@ export async function reviewPackageCheck(
         tests.push(
           "(cd " +
             dir +
-            " && (test -f node_modules/.package-lock.json || npm ci) && npm test" +
-            (serialJest ? " -- --runInBand" : "") +
+            " && (test -f node_modules/.package-lock.json || npm ci) && " +
+            scripts
+              .map((name) =>
+                name === "test"
+                  ? "npm test" + (serialJest ? " -- --runInBand" : "")
+                  : "npm run " + name,
+              )
+              .join(" && ") +
             ")",
         );
       } else if (
@@ -151,7 +193,13 @@ export async function reviewPackageCheck(
         const runner =
           "../".repeat(dir.split("/").length) +
           "common/scripts/install-run-rushx.js";
-        tests.push("(cd " + dir + " && node " + runner + " test)");
+        tests.push(
+          "(cd " +
+            dir +
+            " && " +
+            scripts.map((name) => "node " + runner + " " + name).join(" && ") +
+            ")",
+        );
       } else return null;
     }
     if (projects.size) {
@@ -169,7 +217,9 @@ export async function reviewPackageCheck(
       setup.unshift(install);
       tests.unshift(
         "(" + installed + " || " + install + ")",
-        runner + "build --to-except " + names.join(" --to-except "),
+        ...((typeof build === "function" ? build() : build)
+          ? [runner + "build --to-except " + names.join(" --to-except ")]
+          : []),
       );
     }
     const prefix = await nodePath(root);

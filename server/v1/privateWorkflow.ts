@@ -33,6 +33,7 @@ import { clean, type Journal } from "./journal.ts";
 import { canDeliver, verifiedTree } from "./delivery.ts";
 import { TASKS, type RunAction } from "./taskPlan.ts";
 import { reviewPackageCheck } from "./reviewPackageCheck.ts";
+import { draftCheck, type DraftEvidence } from "./checkDraft.ts";
 
 const exec = promisify(execFile);
 export type LocalResult = {
@@ -152,6 +153,8 @@ interface Job {
   commandId: string;
   checkCommand?: string;
   reviewEdits?: { changedPaths?: string[] };
+  /** Read the linked PR for a check draft. Called only when no check applies. */
+  evidence?: () => Promise<DraftEvidence | undefined>;
   prerequisites: { id: string; result?: string }[];
   local?: LocalResult;
   created: (local: LocalResult) => void;
@@ -178,13 +181,24 @@ export async function runPrivate(job: Job) {
   ]);
   const check = resolved.view.check;
   if (!check) {
+    // Offer a draft when the request and its PR show what to run. A failed
+    // lookup is not an error: the operator can always type the command.
+    const draft = await Promise.resolve(job.evidence?.())
+      .then((evidence) => draftCheck(cwd, plan.description, evidence))
+      .catch(() => null);
+    signal.throwIfAborted();
     return {
       state: "decision" as const,
       output:
         "No check detected for " +
         entry.name +
-        ". Reply with /check followed by one shell command to verify this task in a clean checkout. It runs on the work host. Do not include secrets.",
+        (draft
+          ? ". Draft from your request: " +
+            draft.covers +
+            ". Accept the draft, or reply with /check followed by one shell command. It runs on the work host. Do not include secrets."
+          : ". Reply with /check followed by one shell command to verify this task in a clean checkout. It runs on the work host. Do not include secrets."),
       needsCheck: true,
+      checkDraft: draft?.command,
       local: job.local,
     };
   }

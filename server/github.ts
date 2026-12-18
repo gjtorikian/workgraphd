@@ -1342,6 +1342,44 @@ export async function editRevision(cwd: string, url: string, reviewed: string) {
     );
   return pr.changedPaths;
 }
+// Read what a check draft needs from one PR: the changed files and the names
+// of the failed checks. The names are untrusted text. Use them as keywords
+// only. Never put them in a command.
+export async function pullEvidence(cwd: string, url: string) {
+  const ref = parsePullRequestUrl(url);
+  if (!ref) return;
+  const rows = parseGhRows(
+    await ghRunner(cwd, [
+      "pr",
+      "view",
+      ref.url,
+      "--json",
+      "url,changedFiles,files,statusCheckRollup",
+    ]),
+    "pr evidence",
+  );
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    !row ||
+    text(row.url).toLowerCase() !== ref.url.toLowerCase()
+  )
+    return;
+  const checks: unknown[] = Array.isArray(row.statusCheckRollup)
+    ? row.statusCheckRollup
+    : [];
+  return {
+    changedPaths: changedPaths(row),
+    failing: checks
+      .filter((check) => checkSummary([check]).checksFailed)
+      .slice(0, 30)
+      .map((check) =>
+        isRecord(check)
+          ? clean(text(check.name) || text(check.context), 120)
+          : "",
+      ),
+  };
+}
 export async function reviewPatch(cwd: string, url: string, head: string) {
   return (await reviewSource(cwd, url, head, false)).patch;
 }

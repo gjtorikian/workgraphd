@@ -25,7 +25,11 @@ For a request like `fix https://github.com/example/demo/issues/931`, the host re
 
 For a task about one GitHub PR, the host can match a subscription by its Git origin or use a named checkout. Multiple matches appear as separate choices. Paths supplied by the operator take precedence. A read-only question such as `Why is https://github.com/example/platform/pull/17 failing?` shows a GitHub checks preview when the checkout matches. Only starting that task fetches check status and a bounded error excerpt from up to three failed Actions jobs. The host checks the job repository, run, job ID and PR commit. Pi receives that evidence as untrusted data and has file inspection tools only. No polling subscription is created.
 
-For a writable, unsubscribed Git checkout the plan pins the committed HEAD, current branch and GitHub origin when present. The host makes a private local clone under its task directory, removes the remote and runs a coordinator on one private issue. A user can continue that result without subscribing. A missing check prompts for `/check COMMAND` through the versioned decision mechanism before any model work. Only supply a trusted single-line verification command. Scratch work, non-Git folders, comparisons and patch-only reviews use the existing single-agent paths.
+For a writable, unsubscribed Git checkout the plan pins the committed HEAD, current branch and GitHub origin when present. The host makes a private local clone under its task directory, removes the remote and runs a coordinator on one private issue. A user can continue that result without subscribing. A missing check prompts for `/check COMMAND` through the versioned decision mechanism before any model work. Only supply a trusted single-line verification command.
+
+The host can draft that command. A draft needs one PR link in the request, in the repository of the checkout. The words of the request select the kinds of check: format, lint, types, build and test. A request that refers to CI also uses the names of the failed checks on the PR. The PR file list selects the packages. The draft runs only script names from each package manifest, and it prefers a script that reports over a script that writes. The decision carries the draft as `suggestedAnswer`. The host applies a draft only when it arrives in an answer command. When the evidence is not sufficient, the host asks the plain question.
+
+Scratch work, non-Git folders, comparisons and patch-only reviews use the existing single-agent paths.
 
 ### Review and delivery
 

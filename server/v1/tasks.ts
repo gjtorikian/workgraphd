@@ -11,6 +11,7 @@ import {
   reviewSource,
   headFor,
   inspectChecks,
+  pullEvidence,
 } from "../github.ts";
 import { pullLinks } from "./slackReview.ts";
 import { parsePullRequestUrl } from "../../shared/pullRequest.ts";
@@ -109,6 +110,9 @@ type Task = {
   local?: LocalResult;
   needsCheck?: boolean;
   checkCommand?: string;
+  // The host's draft of the missing check. It is an offer only. The task
+  // uses a command only after the operator sends it as an answer.
+  checkDraft?: string;
   review?: {
     url: string;
     headSha: string;
@@ -499,6 +503,9 @@ export class Tasks {
               350,
             ),
             ...(t.state === "decision" ? { decisionId: run.run } : {}),
+            ...(t.state === "decision" && t.needsCheck && t.checkDraft
+              ? { suggestedAnswer: "/check " + t.checkDraft }
+              : {}),
           };
     return {
       target: { projectId: TASKS, issueId: t.id, version: version(t) },
@@ -1313,6 +1320,7 @@ export class Tasks {
             t.checkCommand = parsed.check.command;
           }
           t.needsCheck = false;
+          delete t.checkDraft;
           // The answer configures this task. Never give it to the model as
           // an instruction or replace the original implementation request.
           input = latest(t).input;
@@ -1485,6 +1493,7 @@ export class Tasks {
         commandId: latest(t).run,
         checkCommand: t.checkCommand,
         reviewEdits: t.edits,
+        evidence: () => this.draftEvidence(t),
         local: t.local,
         prerequisites: t.edits
           ? [{ id: t.edits.issueId, result: t.edits.findings }]
@@ -1510,6 +1519,7 @@ export class Tasks {
       if (!current()) return;
       t.local = result.local;
       t.needsCheck = result.needsCheck;
+      t.checkDraft = result.checkDraft;
       latest(t).output = clean(result.output, 20000);
       this.finish(t, result.state);
     } catch (e) {
@@ -1526,6 +1536,18 @@ export class Tasks {
       this.workflows.delete(t.id);
       if (!this.stopped) setImmediate(() => this.pump());
     }
+  }
+  // A draft uses one PR only: the single link in the operator's request, in
+  // the repository of the selected checkout. Another link is not evidence.
+  private async draftEvidence(t: Task) {
+    const links = pullLinks(t.plan.description);
+    const ref = links.length === 1 ? parsePullRequestUrl(links[0]!) : null;
+    if (
+      !ref ||
+      ref.repository.toLowerCase() !== t.plan.githubRepository?.toLowerCase()
+    )
+      return;
+    return pullEvidence(process.env.WORKGRAPHD_STATE_DIR!, ref.url);
   }
   private async fetchContext(t: Task, deps: Task[], checksUrl?: string) {
     try {
