@@ -1,5 +1,7 @@
 # workgraphd
 
+> **This repository moved.** The code is now in the `workgraphd` directory of [gjtorikian/workgraph](https://github.com/gjtorikian/workgraph). This repository is an archive. It gets no more changes.
+
 Local TypeScript supervisor for pi-workgraph. The workg CLI, the Rex actions and the optional bot adapter use the same authenticated v1 API. Run one supervisor on the machine with the repositories, Pi, Git and provider credentials. Rex connects clients to that machine. Keep HTTP on loopback.
 
 ## First run
